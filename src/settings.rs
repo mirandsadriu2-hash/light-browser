@@ -18,6 +18,8 @@ pub struct Settings {
     pub save_passwords: bool,
     /// "light", "dark" or "system" (same as Windows).
     pub theme: String,
+    /// The picture behind the glass, or "none" for plain colours.
+    pub background: String,
     pub auto_update: bool,
     /// AI apps on this PC may open and use tabs.
     pub ai_control: bool,
@@ -35,6 +37,7 @@ impl Default for Settings {
             search: "google".into(),
             save_passwords: false,
             theme: "system".into(),
+            background: "waves".into(),
             auto_update: true,
             ai_control: false,
         }
@@ -58,6 +61,9 @@ impl Settings {
         self.freeze = self.freeze.clamp(self.rest, 24 * 3600);
         self.sleep = self.sleep.clamp(self.freeze, 7 * 24 * 3600);
         self.max_loaded = self.max_loaded.clamp(1, 100);
+        if crate::glass::picture(&self.background).is_none() {
+            self.background = "none".into();
+        }
         if !matches!(self.theme.as_str(), "light" | "dark") {
             self.theme = "system".into();
         }

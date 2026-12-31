@@ -484,7 +484,7 @@ unsafe fn wire(id: u64, controller: &ICoreWebView2Controller, w: &ICoreWebView2)
             let url = text(|p| args.Request()?.Uri(p));
             let Some(Some(env)) = with(|a| a.engine.env.clone()) else { return Ok(()) };
             if url.starts_with(internal::ORIGIN) {
-                return args.SetResponse(&internal::response(&env)?);
+                return args.SetResponse(&internal::response(&env, &url)?);
             }
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             args.ResourceContext(&mut context)?;

@@ -17,17 +17,28 @@ use crate::{engine, extensions, import, with, WM_IMPORTED};
 pub const ORIGIN: &str = "https://browser.internal/";
 const HTML: &str = include_str!("internal.html");
 const HEADERS: &str = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\
-    X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; \
+    X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; \
     style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub fn url(page: &str) -> String {
     format!("{ORIGIN}{page}")
 }
 
-pub fn response(env: &ICoreWebView2Environment) -> Result<ICoreWebView2WebResourceResponse> {
+pub fn response(env: &ICoreWebView2Environment, url: &str) -> Result<ICoreWebView2WebResourceResponse> {
+    let picture = url.strip_prefix(ORIGIN).and_then(|p| p.strip_prefix("background/")).and_then(crate::glass::picture);
+    let page;
+    let (body, headers) = match picture {
+        Some(jpeg) => (jpeg, "Content-Type: image/jpeg\r\nCache-Control: max-age=86400"),
+        None => {
+            // From the start, so the page does not flash in other colours first.
+            let name = with(|a| a.settings.background.clone()).unwrap_or_default();
+            page = HTML.replacen("data-bg=\"none\"", &format!("data-bg=\"{name}\""), 1);
+            (page.as_bytes(), HEADERS)
+        }
+    };
     unsafe {
-        let body = SHCreateMemStream(Some(HTML.as_bytes()));
-        env.CreateWebResourceResponse(body.as_ref(), 200, windows::core::w!("OK"), &HSTRING::from(HEADERS))
+        let body = SHCreateMemStream(Some(body));
+        env.CreateWebResourceResponse(body.as_ref(), 200, windows::core::w!("OK"), &HSTRING::from(headers))
     }
 }
 
@@ -141,7 +152,8 @@ pub fn message(id: u64, text: &str) {
             let exe = std::env::current_exe().unwrap_or_default();
             if let Some((settings, allowed)) = now {
                 let version = crate::update::VERSION;
-                reply(id, &json!({ "op": "settings", "settings": settings, "engines": engines, "allowed": allowed, "exe": exe, "version": version }));
+                let pictures = crate::glass::PICTURES.map(|p| (p.0, p.1));
+                reply(id, &json!({ "op": "settings", "settings": settings, "engines": engines, "allowed": allowed, "exe": exe, "version": version, "pictures": pictures }));
             }
         }
         "saveSettings" => {

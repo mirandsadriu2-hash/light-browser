@@ -1,6 +1,6 @@
 //! Draws the tab strip and toolbar with plain GDI.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -14,6 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed};
 
 use crate::layout::{Hit, Rect};
+use crate::glass::{self, Look, Scene};
 use crate::{sleep, to_rect, with, App};
 
 struct Theme {
@@ -28,6 +29,8 @@ struct Theme {
     faint: COLORREF,
     accent: COLORREF,
     field_brush: HBRUSH,
+    /// With a picture behind everything, surfaces are glass instead of plain colours.
+    glass: Option<(Look, &'static [u8])>,
 }
 
 const fn rgb(hex: u32) -> COLORREF {
@@ -53,8 +56,8 @@ impl Theme {
         light == 0
     }
 
-    /// `choice` is the theme setting.
-    fn load(choice: &str) -> Self {
+    /// `choice` and `background` are the settings.
+    fn load(choice: &str, background: &str) -> Self {
         let dark = match choice {
             "light" => false,
             "dark" => true,
@@ -66,17 +69,20 @@ impl Theme {
             [0xdfe3e8, 0xffffff, 0xeef1f4, 0xd0d6dd, 0x1b1f24, 0x5f6770, 0x1669c9, 0x969da6]
         };
         let field_brush = unsafe { CreateSolidBrush(rgb(c[2])) };
+        let glass = glass::picture(background).map(|p| (Look::new(dark), p));
+        let (text, dim, faint) = glass.map_or((c[4], c[5], c[7]), |(l, _)| (l.text, l.dim, l.faint));
         Theme {
             dark,
             strip: rgb(c[0]),
             bar: rgb(c[1]),
             field: rgb(c[2]),
             hover: rgb(c[3]),
-            text: rgb(c[4]),
-            dim: rgb(c[5]),
+            text: rgb(text),
+            dim: rgb(dim),
             accent: rgb(c[6]),
-            faint: rgb(c[7]),
+            faint: rgb(faint),
             field_brush,
+            glass,
         }
     }
 }
@@ -88,7 +94,39 @@ impl Drop for Theme {
 }
 
 thread_local! {
-    static THEME: RefCell<Theme> = RefCell::new(Theme::load("system"));
+    static THEME: RefCell<Theme> = RefCell::new(Theme::load("system", "none"));
+    static SCENE: RefCell<Option<Scene>> = const { RefCell::new(None) };
+    static SMALL: RefCell<Option<glass::Small>> = const { RefCell::new(None) };
+    /// The unpacked picture, kept only while the window is being resized.
+    static UNPACKED: RefCell<Option<glass::Small>> = const { RefCell::new(None) };
+    static RESIZING: Cell<bool> = const { Cell::new(false) };
+    /// The pixels being drawn on, while glass is drawn.
+    static CANVAS: Cell<Option<Pixels>> = const { Cell::new(None) };
+    /// The even colour in the middle of the address field, for the text box on it.
+    static WELL: Cell<Option<(u32, HBRUSH)>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Pixels {
+    at: *mut u32,
+    width: usize,
+    height: usize,
+    look: Look,
+    dpi: i32,
+}
+
+impl Pixels {
+    /// Runs `f` with the pixels and the picture. GDI must have finished drawing first.
+    unsafe fn draw<R>(&self, f: impl FnOnce(&mut glass::Canvas, &Scene) -> R) -> Option<R> {
+        let _ = GdiFlush();
+        let px = std::slice::from_raw_parts_mut(self.at, self.width * self.height);
+        let mut c = glass::Canvas { px, width: self.width, height: self.height };
+        SCENE.with(|s| s.borrow().as_ref().map(|s| f(&mut c, s)))
+    }
+
+    unsafe fn pane(&self, r: Rect, radius: i32, tint: glass::Tint, shadow: bool, flat: bool) -> Option<u32> {
+        self.draw(|c, s| c.pane(s, r, radius, tint, self.dpi as f32 / 96.0, shadow, flat))
+    }
 }
 
 thread_local! {
@@ -107,9 +145,13 @@ fn theme<R>(f: impl FnOnce(&Theme) -> R) -> R {
 }
 
 /// Switches to the theme setting's colours and draws the window again.
-pub fn set_theme(hwnd: HWND, choice: &str) {
-    let new = Theme::load(choice);
+pub fn set_theme(hwnd: HWND, choice: &str, background: &str) {
+    let new = Theme::load(choice, background);
     THEME.with(|t| t.replace(new));
+    SCENE.with(|s| s.take());
+    SMALL.with(|s| s.take());
+    UNPACKED.with(|s| s.take());
+    set_well(None);
     title_bar_theme(hwnd);
     menu_theme();
     let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
@@ -335,9 +377,28 @@ pub fn background(hwnd: HWND, dc: HDC) {
     }
 }
 
+/// Remembers the colour behind the address text. True if it changed.
+fn set_well(color: Option<u32>) -> bool {
+    let old = WELL.get();
+    if old.map(|w| w.0) == color {
+        return false;
+    }
+    unsafe {
+        WELL.set(color.map(|c| (c, CreateSolidBrush(rgb(c)))));
+        if let Some((_, brush)) = old {
+            let _ = DeleteObject(brush.into());
+        }
+    }
+    true
+}
+
 pub fn color_edit(dc: HDC) -> LRESULT {
     theme(|t| unsafe {
         SetTextColor(dc, t.text);
+        if let Some((color, brush)) = WELL.get() {
+            SetBkColor(dc, rgb(color));
+            return LRESULT(brush.0 as isize);
+        }
         SetBkColor(dc, t.field);
         LRESULT(t.field_brush.0 as isize)
     })
@@ -350,7 +411,99 @@ unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) {
 }
 
 unsafe fn round(dc: HDC, r: Rect, radius: i32, color: COLORREF) {
+    if let Some(p) = CANVAS.get() {
+        // The theme's surfaces turn to glass; other colours stay solid.
+        let tint = theme(|t| match color {
+            c if c == t.field => Some(p.look.well),
+            c if c == t.hover => Some(p.look.hover),
+            c if c == t.bar || c == t.strip => Some(p.look.pill),
+            _ => None,
+        });
+        if let Some(tint) = tint {
+            p.pane(r, radius, tint, false, false);
+            return;
+        }
+    }
     shape(dc, r, radius, color, None);
+}
+
+/// The user started or stopped dragging the window's edge.
+pub fn resizing(hwnd: HWND, on: bool) {
+    RESIZING.set(on);
+    if !on && UNPACKED.with(|u| u.take()).is_some() {
+        // Once more, properly.
+        SCENE.with(|s| s.borrow_mut().as_mut().map(|s| s.sharp = None));
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+}
+
+/// GDI+'s name for pixels as `0x00RRGGBB`.
+const RGB32: i32 = 0x22009;
+
+/// Fits the picture over `width` by `height`, cutting off what does not fit.
+unsafe fn fit(picture: &Icon, width: i32, height: i32) -> Option<Vec<u32>> {
+    let (mut w, mut h) = (0u32, 0u32);
+    GdipGetImageWidth(picture.0 as *mut GpImage, &mut w);
+    GdipGetImageHeight(picture.0 as *mut GpImage, &mut h);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (left, top, step) = glass::cover(w as f32, h as f32, width as f32, height as f32);
+    let mut px = vec![0u32; (width * height) as usize];
+    let (mut b, mut g) = (std::ptr::null_mut(), std::ptr::null_mut());
+    GdipCreateBitmapFromScan0(width, height, width * 4, RGB32, Some(px.as_mut_ptr() as *const u8), &mut b);
+    if b.is_null() {
+        return None;
+    }
+    GdipGetImageGraphicsContext(b as *mut GpImage, &mut g);
+    GdipSetInterpolationMode(g, InterpolationModeBilinear);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let done = GdipDrawImageRectRect(
+        g, picture.0 as *mut GpImage, 0.0, 0.0, width as f32, height as f32,
+        left, top, width as f32 * step, height as f32 * step, UnitPixel, std::ptr::null(), 0, std::ptr::null_mut(),
+    );
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(b as *mut GpImage);
+    (done.0 == 0).then_some(px)
+}
+
+/// Makes sure the picture fits the window. `whole` if it is shown itself, not only through glass.
+fn prepare_scene(width: i32, height: i32, whole: bool) -> bool {
+    let Some((jpeg, dark)) = theme(|t| t.glass.map(|(_, p)| (p, t.dark))) else { return false };
+    SMALL.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.is_none() {
+            const SIZE: (i32, i32) = (448, 280);
+            let px = unsafe { Icon::new(jpeg).and_then(|p| fit(&p, SIZE.0, SIZE.1)) };
+            *s = px.map(|px| glass::Small { px, width: SIZE.0 as usize, height: SIZE.1 as usize });
+        }
+        let Some(small) = s.as_ref() else { return false };
+        SCENE.with(|s| {
+            let mut s = s.borrow_mut();
+            let (w, h) = (width as usize, height as usize);
+            if !s.as_ref().is_some_and(|s| (s.width, s.height) == (w, h)) {
+                *s = Some(Scene::new(small, w, h, dark));
+            }
+            let Some(s) = s.as_mut() else { return false };
+            if !whole {
+                s.sharp = None;
+            } else if s.sharp.is_none() {
+                s.sharp = UNPACKED.with(|u| unsafe {
+                    let mut u = u.borrow_mut();
+                    if !RESIZING.get() {
+                        return Icon::new(jpeg).and_then(|p| fit(&p, width, height));
+                    }
+                    if u.is_none() {
+                        const SIZE: (i32, i32) = (1600, 1000);
+                        let px = Icon::new(jpeg).and_then(|p| fit(&p, SIZE.0, SIZE.1));
+                        *u = px.map(|px| glass::Small { px, width: SIZE.0 as usize, height: SIZE.1 as usize });
+                    }
+                    u.as_ref().map(|p| p.rough(w, h))
+                });
+            }
+            true
+        })
+    })
 }
 
 /// A rounded rectangle, filled, or outlined if `line` gives a width.
@@ -419,9 +572,35 @@ pub fn paint(hwnd: HWND) {
         .unwrap_or(0);
         if chrome > 0 && r.right > 0 {
             let mem = CreateCompatibleDC(Some(dc));
-            let bmp = CreateCompatibleBitmap(dc, r.right, chrome);
+            let mut bits = std::ptr::null_mut();
+            let mut bmp = HBITMAP::default();
+            // Only the new tab page shows the picture itself; elsewhere the toolbar's glass is enough.
+            let blank = with(|a| a.active_tab().is_some_and(|t| t.url.is_empty())) == Some(true);
+            if prepare_scene(r.right, r.bottom, blank) {
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: r.right,
+                        // Negative: top row first.
+                        biHeight: -chrome,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+            }
+            if bmp.is_invalid() {
+                bmp = CreateCompatibleBitmap(dc, r.right, chrome);
+            }
             let old = SelectObject(mem, bmp.into());
             SetBkMode(mem, TRANSPARENT);
+            let look = theme(|t| t.glass.map(|g| g.0));
+            if let (Some(look), false) = (look, bits.is_null()) {
+                let dpi = with(|a| a.dpi).unwrap_or(96);
+                CANVAS.set(Some(Pixels { at: bits as *mut u32, width: r.right as usize, height: chrome as usize, look, dpi }));
+            }
             theme(|t| {
                 with(|a| {
                     draw_empty_page(mem, a, t);
@@ -430,6 +609,7 @@ pub fn paint(hwnd: HWND) {
                     }
                 })
             });
+            CANVAS.set(None);
             let _ = BitBlt(dc, 0, 0, r.right, chrome, Some(mem), 0, 0, SRCCOPY);
             SelectObject(mem, old);
             let _ = DeleteObject(bmp.into());
@@ -442,7 +622,10 @@ pub fn paint(hwnd: HWND) {
 unsafe fn draw_empty_page(dc: HDC, a: &App, t: &Theme) {
     let Some(tab) = a.active_tab().filter(|t| t.controller.is_none()) else { return };
     let page = a.layout().page();
-    fill(dc, to_rect(page), t.field);
+    match CANVAS.get().filter(|_| tab.url.is_empty()) {
+        Some(p) => drop(p.draw(|c, s| c.picture(s, page.y as usize))),
+        None => fill(dc, to_rect(page), t.field),
+    }
     let text = match &tab.error {
         Some(e) => e.as_str(),
         None if tab.url.is_empty() => return draw_new_tab(dc, a, t),
@@ -465,6 +648,9 @@ unsafe fn draw_new_tab(dc: HDC, a: &App, t: &Theme) {
     SelectObject(dc, old);
     let x = (l.width - mark - gap - size.cx) / 2;
     let badge = Rect { x, y: logo.y + (logo.h - mark) / 2, w: mark, h: mark };
+    if let Some(p) = CANVAS.get() {
+        p.pane(l.panel(mark + gap + size.cx), l.px(30), p.look.panel, true, false);
+    }
     LOGO.with(|i| {
         if let Some(i) = i {
             i.draw(dc, badge);
@@ -503,15 +689,23 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
     let l = a.layout();
     let active = a.active_index();
     let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
-    fill(dc, RECT { left: 0, top: 0, right: l.width, bottom: l.strip_h() }, t.strip);
-    fill(dc, RECT { left: 0, top: l.strip_h(), right: l.width, bottom: l.chrome_h() }, t.bar);
+    let glass = CANVAS.get();
+    if let Some(p) = glass {
+        p.draw(|c, s| c.sheet(s, l.chrome_h() as usize, p.look.sheet));
+    } else {
+        fill(dc, RECT { left: 0, top: 0, right: l.width, bottom: l.strip_h() }, t.strip);
+        fill(dc, RECT { left: 0, top: l.strip_h(), right: l.width, bottom: l.chrome_h() }, t.bar);
+    }
 
     for (i, tab) in a.tabs.iter().enumerate() {
         let r = l.tab(i);
         let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h)) if h == i);
         if i == active || hovered {
             let body = Rect { w: r.w - l.px(2), ..r };
-            if i == active {
+            if glass.is_some() {
+                // A piece of its own, not joined to the toolbar.
+                round(dc, Rect { h: body.h - l.px(3), ..body }, l.px(12), if i == active { t.bar } else { t.hover });
+            } else if i == active {
                 round(dc, body, l.px(9), t.bar);
                 // Square off the bottom so the tab joins the toolbar.
                 fill(dc, to_rect(Rect { y: body.y + body.h - l.px(10), h: l.px(10), ..body }), t.bar);
@@ -588,7 +782,7 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
             round(dc, r, r.h / 2, t.hover);
         }
         let color = match () {
-            _ if !enabled => t.hover,
+            _ if !enabled => if glass.is_some() { t.faint } else { t.hover },
             _ => t.text,
         };
         label(dc, glyph, r, a.fonts.icon, color, center);
@@ -620,7 +814,13 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
     }
 
     let field = l.address();
-    round(dc, field, field.h / 2, t.field);
+    let well = glass.and_then(|p| p.pane(field, field.h / 2, p.look.well, false, true));
+    if well.is_none() {
+        round(dc, field, field.h / 2, t.field);
+    }
+    if set_well(well) {
+        let _ = InvalidateRect(Some(a.edit), None, true);
+    }
     if GetFocus() == a.edit {
         shape(dc, field, field.h / 2, t.accent, Some(l.px(2)));
     }
@@ -684,7 +884,10 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
     ] {
         let hovered = a.hover == Some(hit);
         if hovered {
-            fill(dc, to_rect(r), if hit == Hit::Close { rgb(0xc42b1c) } else { t.hover });
+            match glass {
+                Some(_) if hit != Hit::Close => round(dc, r, 0, t.hover),
+                _ => fill(dc, to_rect(r), if hit == Hit::Close { rgb(0xc42b1c) } else { t.hover }),
+            }
         }
         label(dc, glyph, r, a.fonts.small_icon, if hovered && hit == Hit::Close { rgb(0xffffff) } else { t.text }, center);
     }

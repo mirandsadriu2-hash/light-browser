@@ -210,6 +210,23 @@ impl Layout {
         }
     }
 
+    /// Behind the name and the shortcuts, when there is a picture. `name` is the name's width.
+    pub fn panel(&self, name: i32) -> Rect {
+        let (logo, page) = (self.logo(), self.page());
+        let (mut left, mut right) = ((self.width - name) / 2, (self.width + name) / 2);
+        let mut bottom = logo.y + logo.h;
+        for r in (0..self.shortcuts).map(|i| self.shortcut(i)) {
+            left = left.min(r.x);
+            right = right.max(r.x + r.w);
+            bottom = bottom.max(r.y + r.h);
+        }
+        let (side, end) = (self.px(8), self.px(26));
+        let x = (left - end).max(side);
+        let y = (logo.y - end).max(page.y + side);
+        let bottom = (bottom + self.px(18)).min(page.y + page.h - side);
+        Rect { x, y, w: (right + end).min(self.width - side) - x, h: bottom - y }
+    }
+
     pub fn hit(&self, x: i32, y: i32, active: usize, quick: &[i32]) -> Option<Hit> {
         if self.fullscreen {
             return None;
@@ -331,6 +348,9 @@ mod tests {
                 let r = l.shortcut(i);
                 assert!(r.x >= 0 && r.x + r.w <= width);
                 assert_eq!(l.hit(r.x + r.w / 2, r.y + r.h / 2, 0, &[]), Some(Hit::Shortcut(i)));
+                let p = l.panel(300);
+                assert!(p.x > 0 && p.x + p.w < width && p.y > l.chrome_h() && p.y + p.h < l.height);
+                assert!(p.x <= r.x.max(8) && p.contains(r.x + r.w / 2, r.y));
             }
         }
     }

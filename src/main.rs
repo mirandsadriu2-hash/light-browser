@@ -11,6 +11,7 @@ mod ai;
 mod blocker;
 mod engine;
 mod extensions;
+mod glass;
 mod import;
 mod internal;
 mod layout;
@@ -485,13 +486,14 @@ pub fn apply_settings(new: settings::Settings) {
         if new.ai_control {
             ai::start(a.hwnd, &a.data_dir);
         }
-        let repaint = (a.settings.theme != new.theme).then_some(a.hwnd);
+        let look = |s: &settings::Settings| (s.theme.clone(), s.background.clone());
+        let repaint = (look(&a.settings) != look(&new)).then_some(a.hwnd);
         a.settings = new.clone();
         (a.tabs.iter().filter_map(Tab::webview).collect::<Vec<_>>(), repaint)
     });
     let Some((views, repaint)) = views else { return };
     if let Some(hwnd) = repaint {
-        paint::set_theme(hwnd, &new.theme);
+        paint::set_theme(hwnd, &new.theme, &new.background);
         name_symbols();
     }
     for w in views {
@@ -1668,6 +1670,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_CTLCOLOREDIT => paint::color_edit(HDC(wp.0 as *mut _)),
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                paint::resizing(hwnd, msg == WM_ENTERSIZEMOVE);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_SIZE => {
                 // A minimized page should not keep drawing.
                 let minimized = wp.0 as u32 == SIZE_MINIMIZED;
@@ -1686,8 +1692,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_WINDOWS_THEME => {
-                if with(|a| a.settings.theme == "system") == Some(true) {
-                    paint::set_theme(hwnd, "system");
+                if let Some(Some(background)) = with(|a| (a.settings.theme == "system").then(|| a.settings.background.clone())) {
+                    paint::set_theme(hwnd, "system", &background);
                 }
                 LRESULT(0)
             }
@@ -1930,7 +1936,7 @@ fn main() -> windows::core::Result<()> {
         let store = store.map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
         let settings = settings::Settings::load(&store);
         address::set_engine(&settings.search);
-        paint::set_theme(hwnd, &settings.theme);
+        paint::set_theme(hwnd, &settings.theme, &settings.background);
         let allowed = store.get("ads_allowed").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         if settings.block_ads {
             blocker::start(hwnd, data_dir.clone(), WM_FILTERS);

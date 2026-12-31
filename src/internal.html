@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-bg="none">
 <meta charset="utf-8">
 <title>Light Browser</title>
 <style>
@@ -7,6 +7,28 @@
   @media (prefers-color-scheme: dark) {
     :root { --bg: #2b2b2e; --fg: #f0f0f2; --dim: #a4a4aa; --line: #434348; --field: #1c1c1e; --accent: #5aa9ff; }
   }
+  /* With a picture, the page is one sheet of glass on it, like the rest of the window. */
+  html:not([data-bg=none]) { --fg: #111418; --dim: #3a4048; --line: rgb(0 0 0 / .13); --field: rgb(255 255 255 / .55); --sheet: rgb(255 255 255 / .62); --rim: rgb(255 255 255 / .75); --wash: brightness(1.15);
+    background: #888 center / cover fixed; }
+  @media (prefers-color-scheme: dark) {
+    html:not([data-bg=none]) { --fg: #f8f8fa; --dim: #d2d4da; --line: rgb(255 255 255 / .15); --field: rgb(0 0 0 / .32); --sheet: rgb(18 19 24 / .60); --rim: rgb(255 255 255 / .34); --wash: brightness(.8); --accent: #8ab4f8; }
+  }
+  html[data-bg=waves] { background-image: url(/background/waves); }
+  html[data-bg=fjord] { background-image: url(/background/fjord); }
+  html[data-bg=ember] { background-image: url(/background/ember); }
+  html[data-bg=stone] { background-image: url(/background/stone); }
+  html[data-bg=dune] { background-image: url(/background/dune); }
+  html:not([data-bg=none]) body { background: none; padding: 24px 12px; }
+  html:not([data-bg=none]) main { background: var(--sheet); backdrop-filter: blur(26px) saturate(1.5) var(--wash); border-radius: 28px; padding: 20px 32px 40px;
+    box-shadow: inset 1px 1.5px 1px -.5px var(--rim), inset -1px -1px 1px -.5px var(--rim), 0 12px 40px rgb(0 0 0 / .28); }
+  html:not([data-bg=none]) #note:not(:empty) { background: var(--field); border-radius: 12px; padding: 8px 14px; backdrop-filter: blur(20px); }
+  html:not([data-bg=none]) :is(button, input, select) { border-radius: 12px; }
+  option { background: Canvas; color: CanvasText; }
+  .pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 12px; padding: 6px 0 12px; }
+  .pics button { padding: 0 0 6px; overflow: hidden; border-radius: 14px; font-size: 12px; }
+  .pics button[aria-checked=true] { outline: 2.5px solid var(--accent); outline-offset: 1px; }
+  .pics img, .pics i { display: block; width: 100%; height: 64px; object-fit: cover; margin-bottom: 5px; }
+  .pics i { background: linear-gradient(135deg, #fff 50%, #2b2b2e 50%); }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 "Segoe UI", sans-serif; }
   main { max-width: 780px; margin: 0 auto; padding: 20px 24px 60px; }
@@ -33,7 +55,8 @@
   .opt { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--line); }
   .opt input[type=number] { width: 84px; }
   .opt span small { display: block; color: var(--dim); }
-  #note { color: var(--fg); min-height: 1.5em; position: sticky; bottom: 0; padding: 8px 0; background: var(--bg); }
+  #note { color: var(--fg); min-height: 1.5em; position: sticky; bottom: 0; padding: 8px 0; }
+  #note:not(:empty) { background: var(--bg); }
   label.c { display: inline-flex; gap: 6px; align-items: center; margin-right: 16px; }
 </style>
 <main>
@@ -250,7 +273,8 @@ const pages = {
         ...line('For other apps, add this MCP server:', JSON.stringify({ mcpServers: { 'light-browser': { command: exe, args: ['--mcp'] } } })),
       ];
     };
-    on.settings = ({ settings, engines, allowed, exe, version }) => {
+    on.settings = ({ settings, engines, allowed, exe, version, pictures }) => {
+      document.documentElement.dataset.bg = settings.background;
       const focused = document.activeElement && document.activeElement.id;
       const save = (k, v) => { settings[k] = v; note.textContent = 'Saved.'; send('saveSettings', { settings }); };
       const opt = (name, hint, input) => {
@@ -270,9 +294,21 @@ const pages = {
       for (const [k, n] of [['system', 'Same as Windows'], ['light', 'Light'], ['dark', 'Dark']]) {
         theme.append(el('option', { value: k, textContent: n, selected: k === settings.theme }));
       }
+      const pics = el('div', { className: 'pics' });
+      pics.setAttribute('role', 'radiogroup');
+      pics.setAttribute('aria-labelledby', 'pics');
+      for (const [k, n] of [['none', 'None'], ...pictures]) {
+        const b = el('button', { id: 'pic-' + k, onclick: () => save('background', k) },
+          k === 'none' ? el('i') : el('img', { src: '/background/' + k, alt: '' }), n);
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', k === settings.background);
+        pics.append(b);
+      }
       box.replaceChildren(
         el('h2', { textContent: 'Appearance' }),
         opt('Theme', 'Websites that have both versions follow it too.', theme),
+        el('p', { id: 'pics', textContent: 'Background. With a picture, the browser turns to glass; it uses a little more memory.' }),
+        pics,
         el('h2', { textContent: 'Sleeping tabs' }),
         opt('Use less memory after (seconds)', 'The page keeps running.', num('rest', 1, 2)),
         opt('Freeze after (seconds)', 'The page pauses and comes back instantly.', num('freeze', 1, 2)),

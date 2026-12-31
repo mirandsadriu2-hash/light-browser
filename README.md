@@ -13,6 +13,7 @@ A small Windows web browser that uses less memory. It is written in Rust with a 
 - **Bookmarks, history and top sites** one click away, plus address and search suggestions.
 - **Import** of bookmarks, history and searches from other browsers. Passwords are not imported.
 - **Videos resume** where you stopped.
+- **Liquid glass** over one of five background pictures, or plain colours.
 - **Light and dark theme**, or the same as Windows.
 - **Extensions.** Install Chrome extensions from the Chrome Web Store, from another browser on the PC, or from a file. Not every extension works.
 - **Updates itself** from this project's GitHub releases. You can turn that off in Settings.
