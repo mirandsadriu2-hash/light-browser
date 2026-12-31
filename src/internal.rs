@@ -140,7 +140,8 @@ pub fn message(id: u64, text: &str) {
             let now = with(|a| (a.settings.clone(), a.blocker.allowed.clone()));
             let exe = std::env::current_exe().unwrap_or_default();
             if let Some((settings, allowed)) = now {
-                reply(id, &json!({ "op": "settings", "settings": settings, "engines": engines, "allowed": allowed, "exe": exe }));
+                let version = crate::update::VERSION;
+                reply(id, &json!({ "op": "settings", "settings": settings, "engines": engines, "allowed": allowed, "exe": exe, "version": version }));
             }
         }
         "saveSettings" => {
@@ -159,6 +160,7 @@ pub fn message(id: u64, text: &str) {
             message(id, r#"{"op":"settings"}"#);
         }
         "clearSiteData" => engine::clear_site_data(id),
+        "checkUpdate" => crate::update::check(id),
         // Opens a dialog, which must not happen inside this callback.
         "importFile" => crate::post(crate::Cmd::ImportFile, id),
         "extensions" => extensions::list(id),

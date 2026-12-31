@@ -11,8 +11,6 @@ use webview2_com::*;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-use windows::Win32::System::Com::Urlmon::URLDownloadToFileW;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{engine, import, internal, paint, with, WM_EXTENSION, WM_TELL};
@@ -235,7 +233,7 @@ fn fields(mut b: &[u8]) -> Vec<(u64, &[u8])> {
     out
 }
 
-fn sha256(b: &[u8]) -> Option<[u8; 32]> {
+pub fn sha256(b: &[u8]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut out) }.is_ok().then_some(out)
 }
@@ -441,15 +439,7 @@ fn download(ext: &str, version: &str, to: &Path) -> Res<()> {
         "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={version}\
          &acceptformat=crx2,crx3&x=id%3D{ext}%26installsource%3Dondemand%26uc"
     );
-    let got = unsafe {
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let got = URLDownloadToFileW(None, &HSTRING::from(url), &HSTRING::from(to), 0, None);
-        if com {
-            CoUninitialize();
-        }
-        got
-    };
-    got.map_err(|e| format!("It could not be downloaded. {}", e.message()))?;
+    crate::update::fetch(&url, to).map_err(|e| format!("It could not be downloaded. {e}"))?;
     let bytes = std::fs::read(to).map_err(|_| "The store did not offer it to this browser.")?;
     match signer(&bytes) {
         Some((id, _)) if id == ext => Ok(()),

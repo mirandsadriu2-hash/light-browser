@@ -18,6 +18,7 @@ pub struct Settings {
     pub save_passwords: bool,
     /// "light", "dark" or "system" (same as Windows).
     pub theme: String,
+    pub auto_update: bool,
     /// AI apps on this PC may open and use tabs.
     pub ai_control: bool,
 }
@@ -34,6 +35,7 @@ impl Default for Settings {
             search: "google".into(),
             save_passwords: false,
             theme: "system".into(),
+            auto_update: true,
             ai_control: false,
         }
     }

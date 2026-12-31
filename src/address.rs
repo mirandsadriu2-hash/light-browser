@@ -20,7 +20,7 @@ pub fn set_engine(name: &str) {
     SEARCH.set(e.2);
 }
 
-/// Makes any text safe inside an address.
+/// Makes any text safe as one part of an address.
 pub fn encode(text: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~".contains(&b);
     text.bytes().map(|b| if plain(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()

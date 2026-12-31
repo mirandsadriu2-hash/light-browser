@@ -23,6 +23,7 @@ mod sleep;
 mod store;
 mod suggest;
 mod taskbar;
+mod update;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -148,6 +149,9 @@ pub struct App {
     pub extensions: Vec<extensions::Extension>,
     /// The extension being fetched from the store.
     pub getting: Option<String>,
+    pub updater: update::Updater,
+    /// Start again once this window is closed.
+    restart: bool,
     /// The tab on screen shows an extension in the store.
     installable: bool,
     pub list: suggest::List,
@@ -219,6 +223,8 @@ const WM_WINDOWS_THEME: u32 = WM_APP + 5;
 pub const WM_EXTENSION: u32 = WM_APP + 6;
 /// Shows a message: boxed String in lparam.
 pub const WM_TELL: u32 = WM_APP + 7;
+/// Done looking for a new version: asking tab in wparam, boxed `update::Found` in lparam.
+pub const WM_UPDATE: u32 = WM_APP + 8;
 
 /// Keyboard shortcuts and page events are posted as commands, so they run outside any callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,14 +267,19 @@ pub enum Cmd {
     InstallExtension,
     /// Select the tab whose id is in lparam.
     ShowTab,
+    /// Install the extension shown by the store tab in lparam.
+    InstallFromStore,
+    /// Close and open again with the same tabs, to use a new version.
+    Restart,
 }
 
-const ALL: [Cmd; 27] = [
+const ALL: [Cmd; 29] = [
     Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::PrevTab, Cmd::ReopenTab, Cmd::FocusAddress,
     Cmd::Back, Cmd::Forward, Cmd::Reload, Cmd::Downloads, Cmd::ToggleFullscreen, Cmd::EngineLost,
     Cmd::CloseTabId, Cmd::SelectNth, Cmd::SleepAll, Cmd::ToggleBookmark,
     Cmd::ShowBookmarks, Cmd::ShowHistory, Cmd::ShowImport, Cmd::ImportFile, Cmd::ShowSettings, Cmd::ToggleSiteAds,
     Cmd::RestoreTabs, Cmd::AddShortcut, Cmd::ShowExtensions, Cmd::InstallExtension, Cmd::ShowTab,
+    Cmd::InstallFromStore, Cmd::Restart,
 ];
 
 pub fn post(cmd: Cmd, arg: u64) {
@@ -335,6 +346,26 @@ fn run(cmd: Cmd, arg: u64) {
         }
         Cmd::CloseTabId => close_tab(arg),
         Cmd::ShowTab => select_tab(arg),
+        Cmd::InstallFromStore => {
+            let have = with(|a| {
+                let url = a.tab(arg)?.url.clone();
+                let ext = extensions::store_id(&url)?;
+                Some(a.extensions.iter().any(|e| e.info.id == ext))
+            });
+            match have.flatten() {
+                Some(true) => run(Cmd::ShowExtensions, 0),
+                Some(false) => extensions::from_store(arg),
+                None => {}
+            }
+        }
+        Cmd::Restart => {
+            if let Some(hwnd) = with(|a| {
+                a.restart = true;
+                a.hwnd
+            }) {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
         Cmd::ShowExtensions => open_internal("extensions"),
         Cmd::InstallExtension => extensions::choose_file(arg),
         Cmd::NextTab | Cmd::PrevTab => {
@@ -792,6 +823,10 @@ fn main_menu() {
         if pages.urls.is_empty() {
             let _ = AppendMenuW(marks, MF_STRING | MF_GRAYED, 0, w!("(none yet)"));
         }
+        if let Some(v) = with(|a| a.updater.ready.clone()).flatten() {
+            let _ = AppendMenuW(menu, MF_STRING, Cmd::Restart as usize, &HSTRING::from(format!("Restart to use version {v}")));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         if let Some((state, allow, on)) = ads {
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(state));
             let check = if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -1108,6 +1143,7 @@ pub fn wake(id: u64) {
 fn tick() {
     save_tabs(false);
     ai::rest();
+    update::tick();
     let env = with(|a| a.engine.env.clone()).flatten();
     let hidden = with(|a| unsafe { IsIconic(a.hwnd) }.as_bool()).unwrap_or(true);
     if !hidden {
@@ -1528,15 +1564,8 @@ fn click(l: LPARAM) {
         Some((Hit::Ram, _)) => run(Cmd::SleepAll, 0),
         Some((Hit::Star, _)) => run(Cmd::ToggleBookmark, 0),
         Some((Hit::Install, _)) => {
-            let at = with(|a| {
-                let t = a.active_tab()?;
-                let ext = extensions::store_id(&t.url)?;
-                Some((t.id, a.extensions.iter().any(|e| e.info.id == ext)))
-            });
-            match at.flatten() {
-                Some((_, true)) => run(Cmd::ShowExtensions, 0),
-                Some((id, false)) => extensions::from_store(id),
-                None => {}
+            if let Some(id) = with(|a| a.active) {
+                run(Cmd::InstallFromStore, id);
             }
         }
         Some((Hit::Menu, _)) => main_menu(),
@@ -1602,6 +1631,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_EXTENSION => {
                 extensions::prepared(wp.0 as u64, *Box::from_raw(lp.0 as *mut Result<extensions::Ready, String>));
+                LRESULT(0)
+            }
+            WM_UPDATE => {
+                update::finished(wp.0 as u64, *Box::from_raw(lp.0 as *mut update::Found));
                 LRESULT(0)
             }
             WM_TELL => {
@@ -1779,6 +1812,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if !busy || confirm("A download is still running. Close the browser and stop it?") {
                     save_tabs(true);
                     let _ = DestroyWindow(hwnd);
+                } else {
+                    with(|a| a.restart = false);
                 }
                 LRESULT(0)
             }
@@ -1803,8 +1838,8 @@ fn default_dir() -> PathBuf {
 }
 
 /// `--mcp` runs the helper that AI apps start (see mcp.rs) instead of a window.
-/// `browser [--data-dir <folder>] [--timing <rest,freeze,sleep,max loaded>] [address ...]`
-/// `--timing` is for tests.
+/// `browser [--data-dir <folder>] [--restore <saved tabs>] [--timing <rest,freeze,sleep,max loaded>] [address ...]`
+/// `--timing` is for tests, `--restore` for restarting (see `restore_arg`).
 fn parse_args(args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>, Option<sleep::Timing>) {
     let mut dir = None;
     let mut timing = None;
@@ -1815,6 +1850,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>, Opti
             continue;
         } else if a == "--data-dir" {
             dir = args.next().map(PathBuf::from);
+        } else if a == "--restore" {
+            args.next();
         } else if a == "--timing" {
             let v: Vec<u64> = args.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect();
             if let [rest, freeze, sleep, max] = v[..] {
@@ -1826,6 +1863,24 @@ fn parse_args(args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>, Opti
     }
     let dir = dir.unwrap_or_else(default_dir);
     (dir, urls, timing)
+}
+
+/// The row of saved tabs to open again.
+fn restore_arg(args: impl Iterator<Item = String>) -> Option<i64> {
+    args.skip_while(|a| a != "--restore").nth(1)?.parse().ok()
+}
+
+/// Starts this program again, which after an update is the new version.
+fn start_again(data_dir: &std::path::Path, session: Option<i64>) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut c = std::process::Command::new(exe);
+    if data_dir != default_dir() {
+        c.arg("--data-dir").arg(data_dir);
+    }
+    if let Some(row) = session {
+        c.args(["--restore", &row.to_string()]);
+    }
+    let _ = c.spawn();
 }
 
 fn main() -> windows::core::Result<()> {
@@ -1913,6 +1968,8 @@ fn main() -> windows::core::Result<()> {
                 tip: tip.unwrap_or_default(),
                 extensions,
                 getting: None,
+                updater: Default::default(),
+                restart: false,
                 installable: false,
                 list: Default::default(),
                 shortcuts: Vec::new(),
@@ -1946,6 +2003,14 @@ fn main() -> windows::core::Result<()> {
         relayout();
         select_tab(first);
 
+        if let Some(row) = restore_arg(std::env::args()) {
+            restore_tabs(row);
+            // The blank tab the window opened with is no longer needed.
+            if with(|a| a.active != first && a.tab(first).is_some_and(|t| t.url.is_empty())) == Some(true) {
+                close_tab(first);
+            }
+        }
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd == hwnd || msg.hwnd == edit {
@@ -1962,7 +2027,13 @@ fn main() -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        APP.with(|a| a.borrow_mut().take());
+        // Everything is closed and saved before the new one starts.
+        let old = APP.with(|a| a.borrow_mut().take());
+        let again = old.as_ref().filter(|a| a.restart).map(|a| (a.data_dir.clone(), a.session));
+        drop(old);
+        if let Some((dir, session)) = again {
+            start_again(&dir, session);
+        }
     }
     Ok(())
 }
@@ -1997,5 +2068,9 @@ mod tests {
         assert_eq!(dir, PathBuf::from("D:\\x"));
         assert_eq!(urls, ["https://example.com"]);
         assert_eq!(timing, Some(sleep::Timing { rest: 1, freeze: 2, sleep: 3, max_loaded: 4 }));
+        let args = || ["x.exe", "--restore", "7", "example.com"].map(String::from).into_iter();
+        assert_eq!(restore_arg(args()), Some(7));
+        assert_eq!(parse_args(args().skip(1)).1, ["https://example.com"]);
+        assert_eq!(restore_arg(["x.exe".to_string()].into_iter()), None);
     }
 }

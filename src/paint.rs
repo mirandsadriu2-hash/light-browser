@@ -593,6 +593,11 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         };
         label(dc, glyph, r, a.fonts.icon, color, center);
     }
+    if a.updater.ready.is_some() {
+        // A dot on the menu: a new version waits there.
+        let (r, s) = (l.menu(), l.px(8));
+        round(dc, Rect { x: r.x + r.w - s - l.px(3), y: r.y + l.px(4), w: s, h: s }, s / 2, t.accent);
+    }
     if a.hover == Some(Hit::Ram) {
         round(dc, l.ram(), l.ram().h / 2, t.hover);
     }

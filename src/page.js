@@ -1,7 +1,8 @@
-// Runs at the start of every page and frame. Tells the browser four things: a link was
+// Runs at the start of every page and frame. Tells the browser five things: a link was
 // middle-clicked, whether something typed here would be lost if the tab unloaded, and
 // whether a call, camera or microphone is running (the engine does not protect those itself),
-// and how far a video has played, so it can continue there next time.
+// how far a video has played, so it can continue there next time, and that "Add to Chrome" was
+// pressed in the Chrome Web Store, where the button would otherwise wait for Chrome forever.
 // KEY is random per tab, so pages cannot fake these messages.
 (() => {
   const w = window.chrome && window.chrome.webview;
@@ -128,4 +129,16 @@
   };
   addEventListener('click', link);
   addEventListener('auxclick', link);
+
+  if (location.hostname === 'chromewebstore.google.com') {
+    addEventListener('click', (e) => {
+      if (!e.isTrusted || !location.pathname.startsWith('/detail/')) return;
+      // The word is the same in every language.
+      const b = e.composedPath().find((n) => n.tagName === 'BUTTON');
+      if (!b || !/\bChrome\b/.test(b.textContent)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      post(KEY + 'i');
+    }, true);
+  }
 })();

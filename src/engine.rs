@@ -689,6 +689,7 @@ fn page_message(id: u64, key: &str, msg: &str) -> Option<String> {
             let (url, dur, pos) = (parts.next()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
             with(|a| a.store.save_video(url, dur, pos));
         }
+        Some(("i", _)) => post(Cmd::InstallFromStore, id),
         Some((">", link)) => {
             let (url, title) = link.split_once('\n').unwrap_or((link, ""));
             if url.starts_with("http://") || url.starts_with("https://") {

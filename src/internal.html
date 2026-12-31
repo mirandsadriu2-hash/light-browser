@@ -33,7 +33,7 @@
   .opt { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--line); }
   .opt input[type=number] { width: 84px; }
   .opt span small { display: block; color: var(--dim); }
-  #note { color: var(--fg); min-height: 1.5em; }
+  #note { color: var(--fg); min-height: 1.5em; position: sticky; bottom: 0; padding: 8px 0; background: var(--bg); }
   label.c { display: inline-flex; gap: 6px; align-items: center; margin-right: 16px; }
 </style>
 <main>
@@ -201,7 +201,7 @@ const pages = {
     view.append(
       el('div', { className: 'bar' }, q, el('button', { textContent: 'Search', onclick: search }),
         el('button', { textContent: 'Install from a file…', onclick() { note.textContent = ''; send('extensionFile'); } })),
-      el('p', { textContent: 'On an extension’s page in the store, press “Install extension” in the address field.' }),
+      el('p', { textContent: 'On an extension’s page in the store, press “Add to Chrome”, or “Install extension” in the address field.' }),
       note, list, other,
       el('h2', { textContent: 'Good to know' }),
       el('p', { textContent: 'Most extensions made for Chrome work, but not all, and they do not update themselves: install the new version when there is one. A file can be a .crx, a .zip or the manifest.json of an unpacked extension.' }),
@@ -248,7 +248,7 @@ const pages = {
         ...line('For other apps, add this MCP server:', JSON.stringify({ mcpServers: { 'light-browser': { command: exe, args: ['--mcp'] } } })),
       ];
     };
-    on.settings = ({ settings, engines, allowed, exe }) => {
+    on.settings = ({ settings, engines, allowed, exe, version }) => {
       const focused = document.activeElement && document.activeElement.id;
       const save = (k, v) => { settings[k] = v; note.textContent = 'Saved.'; send('saveSettings', { settings }); };
       const opt = (name, hint, input) => {
@@ -284,6 +284,10 @@ const pages = {
         el('h2', { textContent: 'General' }),
         opt('Search with', '', search),
         opt('Offer to save passwords', 'Kept on this PC by the page engine.', check('save_passwords')),
+        el('h2', { textContent: 'Updates' }),
+        opt('Update automatically', 'New versions install quietly from GitHub and start the next time you open the browser.', check('auto_update')),
+        el('div', { className: 'opt' }, el('span', { textContent: 'You have version ' + version }),
+          el('button', { textContent: 'Check now', onclick() { note.textContent = 'Checking…'; send('checkUpdate'); } })),
         el('h2', { textContent: 'AI control' }),
         opt('Let AI apps use this browser', 'Such as Claude. Only from this PC, and only while this is on.', check('ai_control')),
         ...(settings.ai_control ? aiHelp(exe) : []),

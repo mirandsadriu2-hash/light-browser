@@ -15,6 +15,7 @@ A small Windows web browser that uses less memory. It is written in Rust with a 
 - **Videos resume** where you stopped.
 - **Light and dark theme**, or the same as Windows.
 - **Extensions.** Install Chrome extensions from the Chrome Web Store, from another browser on the PC, or from a file. Not every extension works.
+- **Updates itself** from this project's GitHub releases. You can turn that off in Settings.
 - **AI control (MCP)**, off by default. See below.
 
 ## Memory use
