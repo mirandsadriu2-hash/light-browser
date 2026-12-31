@@ -41,6 +41,9 @@ pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    /// Missing in tabs saved by older versions.
+    #[serde(default)]
+    pub keep: bool,
     pub active: bool,
 }
 
@@ -665,7 +668,9 @@ mod tests {
     #[test]
     fn sessions_are_kept_per_window() {
         let s = Store::in_memory().unwrap();
-        let tab = |u: &str| SavedTab { url: u.into(), title: "T".into(), pinned: false, active: true };
+        let tab = |u: &str| SavedTab { url: u.into(), title: "T".into(), pinned: false, keep: true, active: true };
+        let old = r#"{"url":"https://a.com/","title":"T","pinned":true,"active":false}"#;
+        assert!(!serde_json::from_str::<SavedTab>(old).unwrap().keep);
         let first = s.save_session(None, &[tab("https://a.com/")]).unwrap();
         assert_eq!(s.save_session(first, &[tab("https://b.com/")]).unwrap(), first);
         assert!(s.sessions(first).unwrap().is_empty(), "a window does not offer its own tabs");

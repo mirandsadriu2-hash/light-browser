@@ -56,6 +56,8 @@ pub struct Tab {
     /// The tab whose link or script opened this one.
     pub parent: Option<u64>,
     pub pinned: bool,
+    /// "Keep active" is ticked: it never sleeps.
+    pub keep: bool,
     /// AI apps may use this tab.
     pub ai: bool,
     pub ai_used: u64,
@@ -194,6 +196,8 @@ pub const WM_IMPORTED: u32 = WM_APP + 2;
 const WM_FILTERS: u32 = WM_APP + 3;
 /// An AI request: boxed `ai::Job` in lparam.
 pub const WM_AI: u32 = WM_APP + 4;
+/// Looks up Windows' own light or dark setting again.
+const WM_WINDOWS_THEME: u32 = WM_APP + 5;
 
 /// Keyboard shortcuts and page events are posted as commands, so they run outside any callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,10 +425,15 @@ pub fn apply_settings(new: settings::Settings) {
         if new.ai_control {
             ai::start(a.hwnd, &a.data_dir);
         }
+        let repaint = (a.settings.theme != new.theme).then_some(a.hwnd);
         a.settings = new.clone();
-        a.tabs.iter().filter_map(Tab::webview).collect::<Vec<_>>()
+        (a.tabs.iter().filter_map(Tab::webview).collect::<Vec<_>>(), repaint)
     });
-    for w in views.unwrap_or_default() {
+    let Some((views, repaint)) = views else { return };
+    if let Some(hwnd) = repaint {
+        paint::set_theme(hwnd, &new.theme);
+    }
+    for w in views {
         let _ = engine::configure(&w, &new);
     }
 }
@@ -697,6 +706,7 @@ pub fn add_tab(url: String, parent: Option<u64>) -> u64 {
             error: None,
             parent,
             pinned: false,
+            keep: false,
             ai: from_ai,
             ai_used: 0,
             ai_shown: false,
@@ -851,10 +861,10 @@ fn save_tabs(force: bool) {
             .tabs
             .iter()
             .filter(|t| store::is_web(&t.url) && !t.url.starts_with(internal::ORIGIN))
-            .map(|t| store::SavedTab { url: t.url.clone(), title: t.title.clone(), pinned: t.pinned, active: t.id == active })
+            .map(|t| store::SavedTab { url: t.url.clone(), title: t.title.clone(), pinned: t.pinned, keep: t.keep, active: t.id == active })
             .collect();
         // Some pages change their title every second; that alone is not worth writing to disk.
-        let key = format!("{:?}", tabs.iter().map(|t| (&t.url, t.pinned, t.active, t.title.is_empty())).collect::<Vec<_>>());
+        let key = format!("{:?}", tabs.iter().map(|t| (&t.url, t.pinned, t.keep, t.active, t.title.is_empty())).collect::<Vec<_>>());
         if force || key != a.session_key {
             if let Ok(id) = a.store.save_session(a.session, &tabs) {
                 a.session = id;
@@ -880,6 +890,9 @@ fn restore_tabs(row: i64) {
         if s.pinned {
             set_pinned(id, true);
         }
+        if s.keep {
+            set_keep(id, true);
+        }
         if s.active || show.is_none() {
             show = Some(id);
         }
@@ -899,6 +912,42 @@ fn set_pinned(id: u64, pinned: bool) {
         a.tabs.insert(at, t);
     });
     redraw();
+}
+
+/// Ticks or clears "Keep active". A tab that was already asleep wakes up in the background.
+fn set_keep(id: u64, keep: bool) {
+    with(|a| {
+        a.tab(id).map(|t| {
+            t.keep = keep;
+            // Once cleared, the usual countdown starts from here.
+            t.left_at = memory::now();
+        })
+    });
+    if keep {
+        wake(id);
+    }
+    redraw();
+}
+
+/// Brings a background tab back to full speed without showing it.
+pub fn wake(id: u64) {
+    let state = with(|a| {
+        let active = a.active;
+        let t = a.tab(id).filter(|t| t.id != active && !t.url.is_empty())?;
+        t.stage = Default::default();
+        t.retry_at = 0;
+        if t.controller.is_some() {
+            t.scroll = None;
+            t.pending_history = None;
+        }
+        Some((t.controller.clone(), t.spawning))
+    })
+    .flatten();
+    match state {
+        Some((Some(c), _)) => engine::resume(&c),
+        Some((None, false)) => engine::spawn(id, None),
+        _ => {}
+    }
 }
 
 /// Runs every two seconds: saves the open tabs, updates the RAM counter and moves idle tabs along.
@@ -928,7 +977,7 @@ fn tick() {
                     stage: t.stage,
                     idle,
                     // The page that opened the tab on screen may be waiting for it, as in a sign-in popup.
-                    busy: t.id == a.active || Some(t.id) == opener || t.pinned || t.ai_shown || t.audio || t.calls > 0
+                    busy: t.id == a.active || Some(t.id) == opener || t.pinned || t.keep || t.ai_shown || t.audio || t.calls > 0
                         || t.downloads > 0 || now < t.retry_at || (t.loading && idle < 120),
                     unsaved: t.unsaved > 0,
                 }
@@ -1016,16 +1065,18 @@ fn shortcut_menu(i: usize) {
 }
 
 fn tab_menu(id: u64) {
-    let Some(Some((hwnd, pinned, asleep, ai))) = with(|a| {
+    let Some(Some((hwnd, pinned, keep, asleep, ai))) = with(|a| {
         let (hwnd, on) = (a.hwnd, a.settings.ai_control);
-        a.tab(id).map(|t| (hwnd, t.pinned, t.controller.is_none(), on.then_some(t.ai)))
+        a.tab(id).map(|t| (hwnd, t.pinned, t.keep, t.controller.is_none(), on.then_some(t.ai)))
     }) else {
         return;
     };
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, if pinned { w!("Unpin") } else { w!("Pin (never sleeps)") });
-        let sleep = if asleep || pinned { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let check = if keep { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, MF_STRING | check, 5, w!("Keep active"));
+        let sleep = if asleep || pinned || keep { MF_STRING | MF_GRAYED } else { MF_STRING };
         let _ = AppendMenuW(menu, sleep, 2, w!("Sleep now"));
         if let Some(shared) = ai {
             let check = if shared { MF_CHECKED } else { MF_UNCHECKED };
@@ -1054,6 +1105,7 @@ fn tab_menu(id: u64) {
             tick();
         }
         3 => close_tab(id),
+        5 => set_keep(id, !keep),
         4 => {
             with(|a| a.tab(id).map(|t| t.ai = !t.ai));
             redraw();
@@ -1247,7 +1299,7 @@ fn hit_at(l: LPARAM) -> Option<(Hit, Option<u64>)> {
     with(|a| {
         let hit = a.layout().hit(x, y, a.active_index(), &a.quick)?;
         let id = match hit {
-            Hit::Tab(i) | Hit::TabClose(i) => a.tabs.get(i).map(|t| t.id),
+            Hit::Tab(i) | Hit::TabClose(i) | Hit::TabKeep(i) => a.tabs.get(i).map(|t| t.id),
             _ => None,
         };
         Some((hit, id))
@@ -1302,6 +1354,10 @@ fn set_hover(hwnd: HWND, hit: Option<Hit>, track: Option<TRACKMOUSEEVENT_FLAGS>)
 fn click(l: LPARAM) {
     match hit_at(l) {
         Some((Hit::Tab(_), Some(id))) => select_tab(id),
+        Some((Hit::TabKeep(_), Some(id))) => {
+            let keep = with(|a| a.tab(id).is_some_and(|t| t.keep)) == Some(true);
+            set_keep(id, !keep);
+        }
         Some((Hit::NewTab, _)) => run(Cmd::NewTab, 0),
         Some((Hit::Back, _)) => run(Cmd::Back, 0),
         Some((Hit::Forward, _)) => run(Cmd::Forward, 0),
@@ -1408,13 +1464,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            // Windows may have switched between light and dark. This can arrive in the middle of
+            // other work, so the change waits its turn.
+            WM_SETTINGCHANGE => {
+                let _ = PostMessageW(Some(hwnd), WM_WINDOWS_THEME, WPARAM(0), LPARAM(0));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_WINDOWS_THEME => {
+                if with(|a| a.settings.theme == "system") == Some(true) {
+                    paint::set_theme(hwnd, "system");
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 tick();
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
                 match hit_at(lp) {
-                    Some((Hit::Tab(_) | Hit::TabClose(_), Some(id))) => tab_menu(id),
+                    Some((Hit::Tab(_) | Hit::TabClose(_) | Hit::TabKeep(_), Some(id))) => tab_menu(id),
                     Some((Hit::Shortcut(i), _)) => shortcut_menu(i),
                     _ => {}
                 }
@@ -1466,7 +1534,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_MBUTTONUP => {
                 match hit_at(lp) {
-                    Some((Hit::Tab(_) | Hit::TabClose(_), Some(id))) => close_tab(id),
+                    Some((Hit::Tab(_) | Hit::TabClose(_) | Hit::TabKeep(_), Some(id))) => close_tab(id),
                     Some((Hit::Shortcut(i), _)) => open_shortcut(i, true),
                     _ => {}
                 }
@@ -1604,9 +1672,7 @@ fn main() -> windows::core::Result<()> {
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             0, 0, 0, 0, Some(hwnd), None, Some(instance), None,
         )?;
-        paint::dark_title_bar(hwnd);
         let _ = taskbar::identify(hwnd, &data_dir, data_dir == default_dir());
-        paint::dark_menus();
         // The taskbar picks from these; without them it stretches one size.
         for (kind, size) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let n = GetSystemMetricsForDpi(size, GetDpiForWindow(hwnd));
@@ -1621,6 +1687,7 @@ fn main() -> windows::core::Result<()> {
         let store = store.map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
         let settings = settings::Settings::load(&store);
         address::set_engine(&settings.search);
+        paint::set_theme(hwnd, &settings.theme);
         let allowed = store.get("ads_allowed").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         if settings.block_ads {
             blocker::start(hwnd, data_dir.clone(), WM_FILTERS);

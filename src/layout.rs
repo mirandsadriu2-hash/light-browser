@@ -18,6 +18,8 @@ impl Rect {
 pub enum Hit {
     Tab(usize),
     TabClose(usize),
+    /// The "Keep active" checkbox.
+    TabKeep(usize),
     NewTab,
     Back,
     Forward,
@@ -76,6 +78,12 @@ impl Layout {
             return None;
         }
         Some(Rect { x: t.x + t.w - s - self.px(6), y: t.y + (t.h - s) / 2, w: s, h: s })
+    }
+    /// The "Keep active" checkbox, beside the close button. Narrow tabs need the room for the
+    /// title; there it is only in the tab's menu.
+    pub fn tab_keep(&self, i: usize, active: bool) -> Option<Rect> {
+        let c = self.tab_close(i, active)?;
+        (self.tab(i).w >= self.px(100)).then_some(Rect { x: c.x - c.w, ..c })
     }
     pub fn new_tab(&self) -> Rect {
         let s = self.px(28);
@@ -199,6 +207,9 @@ impl Layout {
             if self.tab_close(i, i == active).is_some_and(|r| r.contains(x, y)) {
                 return Some(Hit::TabClose(i));
             }
+            if self.tab_keep(i, i == active).is_some_and(|r| r.contains(x, y)) {
+                return Some(Hit::TabKeep(i));
+            }
             if self.tab(i).contains(x, y) {
                 return Some(Hit::Tab(i));
             }
@@ -255,6 +266,8 @@ mod tests {
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::Tab(1)));
         let (x, y) = mid(l.tab_close(2, false).unwrap());
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::TabClose(2)));
+        let (x, y) = mid(l.tab_keep(2, false).unwrap());
+        assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::TabKeep(2)));
         let (x, y) = mid(l.new_tab());
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::NewTab));
         let (x, y) = mid(l.downloads());
@@ -307,6 +320,7 @@ mod tests {
         let l = l(20, 96);
         assert!(l.tab_close(3, false).is_none());
         assert!(l.tab_close(3, true).is_some());
+        assert!(l.tab_keep(3, true).is_none());
     }
 
     #[test]

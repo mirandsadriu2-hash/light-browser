@@ -1,6 +1,6 @@
 //! Draws the tab strip and toolbar with plain GDI.
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -35,7 +35,8 @@ const fn rgb(hex: u32) -> COLORREF {
 }
 
 impl Theme {
-    fn load() -> Self {
+    /// Whether Windows asks apps to be dark.
+    fn windows_is_dark() -> bool {
         let mut light = 1u32;
         let mut size = 4u32;
         unsafe {
@@ -49,7 +50,16 @@ impl Theme {
                 Some(&mut size),
             );
         }
-        let dark = light == 0;
+        light == 0
+    }
+
+    /// `choice` is the theme setting.
+    fn load(choice: &str) -> Self {
+        let dark = match choice {
+            "light" => false,
+            "dark" => true,
+            _ => Self::windows_is_dark(),
+        };
         let c = if dark {
             [0x1e1f23, 0x35363b, 0x26272b, 0x47484e, 0xf0f0f2, 0xa6a7ad, 0x8ab4f8, 0x72737a]
         } else {
@@ -71,8 +81,14 @@ impl Theme {
     }
 }
 
+impl Drop for Theme {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteObject(self.field_brush.into()) };
+    }
+}
+
 thread_local! {
-    static THEME: OnceCell<Theme> = const { OnceCell::new() };
+    static THEME: RefCell<Theme> = RefCell::new(Theme::load("system"));
 }
 
 thread_local! {
@@ -87,7 +103,16 @@ thread_local! {
 }
 
 fn theme<R>(f: impl FnOnce(&Theme) -> R) -> R {
-    THEME.with(|t| f(t.get_or_init(Theme::load)))
+    THEME.with(|t| f(&t.borrow()))
+}
+
+/// Switches to the theme setting's colours and draws the window again.
+pub fn set_theme(hwnd: HWND, choice: &str) {
+    let new = Theme::load(choice);
+    THEME.with(|t| t.replace(new));
+    title_bar_theme(hwnd);
+    menu_theme();
+    let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
 }
 
 #[derive(Default)]
@@ -95,6 +120,7 @@ pub struct Fonts {
     pub text: HFONT,
     icon: HFONT,
     small_icon: HFONT,
+    check: HFONT,
     title: HFONT,
     letter: HFONT,
 }
@@ -112,6 +138,7 @@ impl Fonts {
             // ClearType tints thin symbols green and red.
             icon: make(15, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
             small_icon: make(10, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
+            check: make(13, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
             title: make(36, w!("Segoe UI Light"), ANTIALIASED_QUALITY),
             letter: make(16, w!("Segoe UI Semibold"), ANTIALIASED_QUALITY),
         }
@@ -120,7 +147,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.text, self.icon, self.small_icon, self.title, self.letter] {
+        for f in [self.text, self.icon, self.small_icon, self.check, self.title, self.letter] {
             if !f.is_invalid() {
                 let _ = unsafe { DeleteObject(f.into()) };
             }
@@ -196,26 +223,30 @@ fn icon_for<'a>(a: &'a App, url: &str) -> Option<&'a Icon> {
     a.icons.get(crate::blocker::site(url)?)?.as_ref()
 }
 
-pub fn dark_title_bar(hwnd: HWND) {
+fn title_bar_theme(hwnd: HWND) {
     let on = BOOL(theme(|t| t.dark) as i32);
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4) };
 }
 
-/// Makes Windows draw this program's menus dark when apps are dark. Windows has no public call
+/// Makes Windows draw this program's menus dark in the dark theme. Windows has no public call
 /// for it; if a version lacks this one, menus simply stay light.
-pub fn dark_menus() {
+fn menu_theme() {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    if !theme(|t| t.dark) {
-        return;
-    }
+    let dark = theme(|t| t.dark);
     unsafe {
         // GDI+ has an `Ok` of its own.
         let Some(lib) = LoadLibraryW(w!("uxtheme.dll")).ok() else { return };
         // SetPreferredAppMode, exported only by number.
         if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(135 as *const u8)) {
+            const DEFAULT: i32 = 0;
             const FORCE_DARK: i32 = 2;
             let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            f(FORCE_DARK);
+            f(if dark { FORCE_DARK } else { DEFAULT });
+        }
+        // FlushMenuThemes. Without it, menus keep the colours they were first drawn in.
+        if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(136 as *const u8)) {
+            let f: extern "system" fn() = std::mem::transmute(f);
+            f();
         }
     }
 }
@@ -482,7 +513,7 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
 
     for (i, tab) in a.tabs.iter().enumerate() {
         let r = l.tab(i);
-        let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h)) if h == i);
+        let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h) | Hit::TabKeep(h)) if h == i);
         if i == active || hovered {
             let body = Rect { w: r.w - l.px(2), ..r };
             if i == active {
@@ -501,19 +532,28 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         }
         let close = l.tab_close(i, i == active);
         let pad = l.px(if r.w < l.px(50) { 4 } else { 12 });
-        let end = close.map_or(r.x + r.w - l.px(6), |c| c.x);
+        let keep = l.tab_keep(i, i == active);
+        let end = keep.or(close).map_or(r.x + r.w - l.px(6), |c| c.x);
         let mut start = r.x + pad;
-        let logo = icon_for(a, &tab.url);
-        if let Some(icon) = logo {
+        let mut draw_logo = |icon: &Icon| {
             let s = l.px(16);
             // Alone in a narrow tab, the logo goes in the middle.
             let x = if r.w < l.px(50) && close.is_none() { r.x + (r.w - s) / 2 } else { start };
             icon.draw(dc, Rect { x, y: r.y + (r.h - s) / 2, w: s, h: s });
             start = x + s + l.px(8);
-        }        // Robot (AI may use it), pin, moon (asleep) or speaker (playing).
+        };
+        if tab.url.is_empty() {
+            // A new tab shows the browser's own logo.
+            LOGO.with(|i| i.as_ref().map(&mut draw_logo));
+        } else if let Some(icon) = icon_for(a, &tab.url) {
+            draw_logo(icon);
+        }
+        // Robot (AI may use it), pin, tick (kept active, no room for the checkbox), moon (asleep)
+        // or speaker (playing).
         let mark = match () {
             _ if tab.ai => "\u{E99A}",
             _ if tab.pinned => "\u{E718}",
+            _ if tab.keep && keep.is_none() => "\u{E73E}",
             _ if tab.asleep() => "\u{E708}",
             _ if tab.audio => "\u{E767}",
             _ => "",
@@ -528,10 +568,17 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
             _ if tab.asleep() || tab.stage == sleep::Stage::Frozen => t.faint,
             _ => t.dim,
         };
+        // Pointing at the checkbox says what it is for.
+        let on_keep = a.hover == Some(Hit::TabKeep(i));
+        let title = if on_keep { "Keep active" } else { tab.label() };
         label(
-            dc, tab.label(), Rect { x: start, w: end - start, ..r }, a.fonts.text, color,
+            dc, title, Rect { x: start, w: end - start, ..r }, a.fonts.text, color,
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        if let Some(c) = keep {
+            let color = if tab.keep { t.accent } else if on_keep { t.text } else { t.dim };
+            label(dc, if tab.keep { "\u{E73A}" } else { "\u{E739}" }, c, a.fonts.check, color, center);
+        }
         if let Some(c) = close {
             if a.hover == Some(Hit::TabClose(i)) {
                 round(dc, c, c.h / 2, if i == active { t.hover } else { t.bar });

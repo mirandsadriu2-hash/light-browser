@@ -513,6 +513,13 @@ pub fn configure(w: &ICoreWebView2, s: &crate::settings::Settings) -> Result<()>
         if s.block_ads {
             w.AddWebResourceRequestedFilter(all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         }
+        // Websites and our own pages see this as the preferred colours. Older engines lack it.
+        let scheme = match s.theme.as_str() {
+            "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+        };
+        let _ = w.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()?.SetPreferredColorScheme(scheme));
         w.Settings()?.cast::<ICoreWebView2Settings4>()?.SetIsPasswordAutosaveEnabled(s.save_passwords)
     }
 }
@@ -669,13 +676,24 @@ fn save_history(id: u64, json: &str) {
     with(|a| a.tab(id).map(|t| t.pending_history = Some((urls, now))));
 }
 
+/// Thaws a page that stays in the background.
+pub fn resume(c: &ICoreWebView2Controller) {
+    // Fails harmlessly if the page was not frozen.
+    let _ = unsafe { c.CoreWebView2().and_then(|w| w.cast::<ICoreWebView2_3>()?.Resume()) };
+    set_low_memory(c, false);
+}
+
 fn suspend(id: u64, w: &ICoreWebView2) -> Result<()> {
-    if with(|a| a.active == id) != Some(false) {
+    // Freezing takes a moment; the user may have come back or ticked "Keep active" meanwhile.
+    let kept = move || with(|a| a.tab(id).is_some_and(|t| t.keep)) == Some(true);
+    if with(|a| a.active == id) != Some(false) || kept() {
         return Ok(());
     }
     let done = TrySuspendCompletedHandler::create(Box::new(move |r, frozen| {
         let left = with(|a| a.active != id) == Some(true);
-        if left && r.is_ok() && frozen {
+        if left && kept() {
+            crate::wake(id);
+        } else if left && r.is_ok() && frozen {
             update(id, |t| {
                 t.stage = sleep::Stage::Frozen;
                 t.retry_at = 0;

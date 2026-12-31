@@ -211,13 +211,19 @@ const pages = {
       const check = (k) => el('input', { type: 'checkbox', id: k, checked: settings[k], onchange: (e) => save(k, e.target.checked) });
       const search = el('select', { id: 'search', onchange: (e) => save('search', e.target.value) });
       for (const [k, n] of engines) search.append(el('option', { value: k, textContent: n, selected: k === settings.search }));
+      const theme = el('select', { id: 'theme', onchange: (e) => save('theme', e.target.value) });
+      for (const [k, n] of [['system', 'Same as Windows'], ['light', 'Light'], ['dark', 'Dark']]) {
+        theme.append(el('option', { value: k, textContent: n, selected: k === settings.theme }));
+      }
       box.replaceChildren(
+        el('h2', { textContent: 'Appearance' }),
+        opt('Theme', 'Websites that have both versions follow it too.', theme),
         el('h2', { textContent: 'Sleeping tabs' }),
         opt('Use less memory after (seconds)', 'The page keeps running.', num('rest', 1, 2)),
         opt('Freeze after (seconds)', 'The page pauses and comes back instantly.', num('freeze', 1, 2)),
         opt('Unload after (minutes)', 'The page is closed and reloads when you click its tab.', num('sleep', 60, 1)),
         opt('Tabs kept loaded', 'Beyond this, the oldest unload sooner.', num('max_loaded', 1, 1)),
-        el('p', { textContent: 'Pinned tabs, sound, calls and downloads keep running. Tabs with text you typed are never unloaded.' }),
+        el('p', { textContent: 'Tick the box on a tab to keep it active. Pinned tabs, sound, calls and downloads keep running too. Tabs with text you typed are never unloaded.' }),
         el('h2', { textContent: 'Ads and trackers' }),
         opt('Block ads and trackers', 'Uses EasyList and EasyPrivacy, updated every few days.', check('block_ads')),
         ...allowed.map((s) => el('div', { className: 'row' }, el('span', { className: 't', textContent: 'Ads allowed on ' + s }),

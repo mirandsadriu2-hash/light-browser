@@ -16,6 +16,8 @@ pub struct Settings {
     pub block_ads: bool,
     pub search: String,
     pub save_passwords: bool,
+    /// "light", "dark" or "system" (same as Windows).
+    pub theme: String,
     /// AI apps on this PC may open and use tabs.
     pub ai_control: bool,
 }
@@ -31,6 +33,7 @@ impl Default for Settings {
             block_ads: true,
             search: "google".into(),
             save_passwords: false,
+            theme: "system".into(),
             ai_control: false,
         }
     }
@@ -53,6 +56,9 @@ impl Settings {
         self.freeze = self.freeze.clamp(self.rest, 24 * 3600);
         self.sleep = self.sleep.clamp(self.freeze, 7 * 24 * 3600);
         self.max_loaded = self.max_loaded.clamp(1, 100);
+        if !matches!(self.theme.as_str(), "light" | "dark") {
+            self.theme = "system".into();
+        }
         self
     }
 
@@ -77,6 +83,12 @@ mod tests {
         assert_eq!(Settings::load(&store), Settings { max_loaded: 1, ..Default::default() });
         store.set("settings", "?").unwrap();
         assert_eq!(Settings::load(&store), Settings::default());
+    }
+
+    #[test]
+    fn unknown_themes_follow_windows() {
+        let theme = |t: &str| Settings { theme: t.into(), ..Default::default() }.checked().theme;
+        assert_eq!([theme("light"), theme("dark"), theme("system"), theme("pink")], ["light", "dark", "system", "system"]);
     }
 
     #[test]
