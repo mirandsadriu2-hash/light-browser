@@ -157,7 +157,7 @@ impl Drop for Fonts {
 pub struct Icon(*mut GpBitmap);
 
 impl Icon {
-    fn new(png: &[u8]) -> Option<Self> {
+    pub fn new(png: &[u8]) -> Option<Self> {
         SMOOTH.with(|_| ());
         let mut b = std::ptr::null_mut();
         unsafe {
@@ -198,22 +198,6 @@ fn load_icons(a: &mut App) {
             let icon = a.store.icon(&site).and_then(|png| Icon::new(&png));
             a.icons.insert(site, icon);
         }
-    }
-}
-
-pub fn text_widths(hwnd: HWND, font: HFONT, texts: &[&str]) -> Vec<i32> {
-    unsafe {
-        let dc = GetDC(Some(hwnd));
-        let old = SelectObject(dc, font.into());
-        let widths = texts.iter().map(|t| {
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut size);
-            size.cx
-        });
-        let widths = widths.collect();
-        SelectObject(dc, old);
-        ReleaseDC(Some(hwnd), dc);
-        widths
     }
 }
 
@@ -335,6 +319,19 @@ unsafe fn draw_list(dc: HDC, a: &App, t: &Theme, area: RECT) {
             }
             label(dc, "\u{E711}", remove, a.fonts.small_icon, t.text, center);
         }
+    }
+}
+
+pub fn is_dark() -> bool {
+    theme(|t| t.dark)
+}
+
+/// Fills a window that waits for its page.
+pub fn background(hwnd: HWND, dc: HDC) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+        fill(dc, r, theme(|t| t.field));
     }
 }
 
@@ -638,15 +635,27 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         label(dc, glyph, r, a.fonts.icon, color, center);
     }
 
-    for (i, r) in l.quick(&a.quick).into_iter().enumerate() {
-        let (symbol, name) = crate::QUICK[i];
-        round(dc, r, r.h / 2, if a.hover == Some(Hit::Quick(i)) { t.hover } else { t.field });
-        let at = Rect { x: r.x + l.px(11), w: l.px(16), ..r };
-        label(dc, symbol, at, a.fonts.icon, t.accent, center);
-        let arrow = Rect { x: r.x + r.w - l.px(20), w: l.px(10), ..r };
-        let x = at.x + at.w + l.px(7);
-        label(dc, name, Rect { x, w: arrow.x - x, ..r }, a.fonts.text, t.text, DT_VCENTER | DT_SINGLELINE);
-        label(dc, "\u{E70D}", arrow, a.fonts.small_icon, t.dim, center);
+    let quick = l.quick(&a.quick);
+    // One shape behind the extensions, so their place is clear even with none installed.
+    if let (Some(first), Some(last)) = (quick.get(crate::EXTENSIONS), quick.last()) {
+        round(dc, Rect { w: last.x + last.w - first.x, ..*first }, first.h / 2, t.field);
+    }
+    for (i, r) in quick.into_iter().enumerate() {
+        if a.hover == Some(Hit::Quick(i)) {
+            round(dc, r, r.h / 2, t.hover);
+        }
+        if let Some((symbol, _)) = crate::QUICK.get(i) {
+            label(dc, symbol, r, a.fonts.icon, t.accent, center);
+        } else if let Some(e) = a.shown_extensions().nth(i - crate::QUICK.len()) {
+            let s = l.px(18);
+            match &e.icon {
+                Some(icon) => icon.draw(dc, Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s }),
+                None => {
+                    let first: String = e.info.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                    label(dc, &first, r, a.fonts.letter, t.text, center);
+                }
+            }
+        }
     }
     let zoomed = IsZoomed(a.hwnd).as_bool();
     for (r, hit, glyph) in [

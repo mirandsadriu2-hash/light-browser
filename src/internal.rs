@@ -12,7 +12,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::store::Store;
-use crate::{engine, import, with, WM_IMPORTED};
+use crate::{engine, extensions, import, with, WM_IMPORTED};
 
 pub const ORIGIN: &str = "https://browser.internal/";
 const HTML: &str = include_str!("internal.html");
@@ -161,6 +161,11 @@ pub fn message(id: u64, text: &str) {
         "clearSiteData" => engine::clear_site_data(id),
         // Opens a dialog, which must not happen inside this callback.
         "importFile" => crate::post(crate::Cmd::ImportFile, id),
+        "extensions" => extensions::list(id),
+        "extensionFile" => crate::post(crate::Cmd::InstallExtension, id),
+        "extensionOn" => extensions::turn(id, s("id"), m["on"] == true),
+        "extensionRemove" => extensions::remove(id, s("id")),
+        "extensionOptions" => extensions::open_options(s("id")),
         _ => {}
     }
     if list_again {
@@ -180,10 +185,11 @@ pub fn finished(id: u64, text: &str) {
     crate::redraw();
 }
 
-pub fn import_file(id: u64) {
-    let Some(hwnd) = with(|a| a.hwnd) else { return };
+/// Asks for a file. `filter` is in the form Windows wants: name, NUL, patterns, two NULs.
+pub fn choose(filter: &str) -> Option<PathBuf> {
+    let hwnd = with(|a| a.hwnd)?;
     let mut path = vec![0u16; 4096];
-    let filter: Vec<u16> = "Bookmarks (*.html)\0*.html;*.htm\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -194,10 +200,14 @@ pub fn import_file(id: u64) {
         ..Default::default()
     };
     if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
-        return;
+        return None;
     }
     let len = path.iter().position(|&c| c == 0).unwrap_or(0);
-    let path = PathBuf::from(String::from_utf16_lossy(&path[..len]));
+    Some(PathBuf::from(String::from_utf16_lossy(&path[..len])))
+}
+
+pub fn import_file(id: u64) {
+    let Some(path) = choose("Bookmarks (*.html)\0*.html;*.htm\0\0") else { return };
     in_background(id, move |store, _| {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let nodes = import::html_bookmarks(&String::from_utf8_lossy(&bytes));

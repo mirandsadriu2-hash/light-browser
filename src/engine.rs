@@ -5,8 +5,9 @@ use std::cell::Cell;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{ERROR_INVALID_STATE, E_FAIL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use crate::{add_tab, focus_page, internal, memory, post, sleep, redraw, select_tab, set_fullscreen, shortcut, sync_address, sync_title};
 use crate::{to_rect, with, Cmd, Tab};
@@ -23,9 +24,19 @@ pub struct Engine {
     starting: bool,
     generation: u64,
     waiting: Vec<(u64, Option<Popup>)>,
+    /// Other work that needs the engine.
+    then: Vec<Then>,
+    /// Running without extensions, because an older window of ours started the engine that way.
+    pub plain: bool,
+    synced: bool,
+    /// Tabs waiting for another try, and how many tries were made.
+    again: Vec<u64>,
+    tries: u32,
 }
 
-fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+type Then = Box<dyn FnOnce(&ICoreWebView2Environment)>;
+
+pub fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
     let mut p = PWSTR::null();
     let ok = get(&mut p).is_ok();
     let s = CoTaskMemPWSTR::from(p);
@@ -43,18 +54,36 @@ pub fn source(w: &ICoreWebView2) -> String {
 
 /// Gives the tab a web view, starting the shared engine first if needed.
 pub fn spawn(id: u64, popup: Option<Popup>) {
-    let start = with(|a| {
+    with(|a| {
         if let Some(t) = a.tab(id) {
             t.spawning = true;
             t.error = None;
         }
         a.engine.waiting.push((id, popup));
+    });
+    start();
+}
+
+/// Runs `f` once the engine is there, starting it if needed.
+pub fn with_env(f: impl FnOnce(&ICoreWebView2Environment) + 'static) {
+    with(|a| a.engine.then.push(Box::new(f)));
+    start();
+}
+
+fn start() {
+    let start = with(|a| {
         let start = a.engine.env.is_none() && !a.engine.starting;
         a.engine.starting |= start;
-        start.then(|| a.data_dir.clone())
+        start.then(|| (a.data_dir.clone(), a.engine.plain))
     });
     match start {
-        Some(Some(dir)) => {
+        Some(Some((dir, plain))) => {
+            // Older versions gave no options at all, and even default ones count as different.
+            let options = (!plain).then(|| {
+                let o = CoreWebView2EnvironmentOptions::default();
+                unsafe { o.set_are_browser_extensions_enabled(true) };
+                ICoreWebView2EnvironmentOptions::from(o)
+            });
             let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, env| {
                 with(|a| {
                     a.engine.starting = false;
@@ -67,7 +96,7 @@ pub fn spawn(id: u64, popup: Option<Popup>) {
                 Ok(())
             }));
             let started = unsafe {
-                CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &HSTRING::from(dir.as_path()), None, &handler)
+                CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &HSTRING::from(dir.as_path()), options.as_ref(), &handler)
             };
             if let Err(e) = started {
                 with(|a| a.engine.starting = false);
@@ -79,14 +108,46 @@ pub fn spawn(id: u64, popup: Option<Popup>) {
     }
 }
 
+/// Every window of one profile shares an engine, and must ask for the same options. During an
+/// update an older window may still be open that asked for none; then we go without extensions.
+/// The engine needs a moment to forget the refused try, so the next one comes by timer.
+fn try_plain(id: u64, e: &windows::core::Error) -> bool {
+    if e.code() != ERROR_INVALID_STATE.to_hresult() {
+        return false;
+    }
+    let hwnd = with(|a| {
+        if a.engine.tries >= 20 {
+            return None;
+        }
+        a.engine.tries += 1;
+        a.engine.plain = true;
+        a.engine.env = None;
+        a.engine.again.push(id);
+        Some(a.hwnd)
+    })
+    .flatten();
+    hwnd.is_some_and(|h| unsafe { SetTimer(Some(h), TRY_AGAIN, 250, None) } != 0)
+}
+
+/// The timer that calls `try_again`.
+pub const TRY_AGAIN: usize = 2;
+
+pub fn try_again() {
+    let ids = with(|a| std::mem::take(&mut a.engine.again));
+    ids.unwrap_or_default().into_iter().for_each(|id| spawn(id, None));
+}
+
 fn describe(e: Option<windows::core::Error>) -> String {
     let why = e.map(|e| e.message()).unwrap_or_default();
     format!("The WebView2 engine could not start. Check that the Microsoft Edge WebView2 Runtime is installed.\n{why}")
 }
 
 fn fail_waiting(why: &str) {
-    let waiting = with(|a| std::mem::take(&mut a.engine.waiting)).unwrap_or_default();
-    for (id, popup) in waiting {
+    let waiting = with(|a| {
+        a.engine.then.clear();
+        std::mem::take(&mut a.engine.waiting)
+    });
+    for (id, popup) in waiting.unwrap_or_default() {
         fail(id, popup, why);
     }
 }
@@ -109,17 +170,19 @@ fn fail(id: u64, popup: Option<Popup>, why: &str) {
 }
 
 fn create_waiting() {
-    let Some((Some(env), hwnd, waiting)) = with(|a| {
-        let env = a.engine.env.clone();
-        let waiting = if env.is_some() { std::mem::take(&mut a.engine.waiting) } else { Vec::new() };
-        (env, a.hwnd, waiting)
+    let Some(Some((env, hwnd, waiting, then))) = with(|a| {
+        let env = a.engine.env.clone()?;
+        let e = &mut a.engine;
+        Some((env, a.hwnd, std::mem::take(&mut e.waiting), std::mem::take(&mut e.then)))
     }) else {
         return;
     };
+    then.into_iter().for_each(|f| f(&env));
     for (id, popup) in waiting {
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
             match (result, controller) {
                 (Ok(()), Some(c)) => ready(id, c, popup),
+                (Err(e), _) if popup.is_none() && try_plain(id, &e) => {}
                 (r, _) => fail(id, popup, &describe(r.err())),
             }
             Ok(())
@@ -138,7 +201,9 @@ fn ready(id: u64, controller: ICoreWebView2Controller, popup: Option<Popup>) {
         t.spawning = false;
         t.controller = Some(controller.clone());
         t.loading = popup.is_none();
-        Some((page, active, t.url.clone()))
+        let url = t.url.clone();
+        a.engine.tries = 0;
+        Some((page, active, url))
     })
     .flatten();
     unsafe {
@@ -154,7 +219,12 @@ fn ready(id: u64, controller: ICoreWebView2Controller, popup: Option<Popup>) {
         let _ = controller.SetBounds(page);
         let _ = controller.SetIsVisible(active);
         let webview = match controller.CoreWebView2().and_then(|w| wire(id, &controller, &w).map(|_| w)) {
-            Ok(w) => w,
+            Ok(w) => {
+                if with(|a| !a.engine.plain && !std::mem::replace(&mut a.engine.synced, true)) == Some(true) {
+                    crate::extensions::sync(&w);
+                }
+                w
+            }
             Err(e) => {
                 with(|a| a.tab(id).map(|t| t.controller = None));
                 let _ = controller.Close();
@@ -504,6 +574,16 @@ unsafe fn wire(id: u64, controller: &ICoreWebView2Controller, w: &ICoreWebView2)
     Ok(())
 }
 
+/// Websites and our own pages see this as the preferred colours. Older engines lack it.
+pub fn color_scheme(w: &ICoreWebView2, s: &crate::settings::Settings) {
+    let scheme = match s.theme.as_str() {
+        "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    };
+    let _ = unsafe { w.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()?.SetPreferredColorScheme(scheme)) };
+}
+
 /// Applies the settings that live inside the engine.
 pub fn configure(w: &ICoreWebView2, s: &crate::settings::Settings) -> Result<()> {
     let all = windows::core::w!("*");
@@ -513,13 +593,7 @@ pub fn configure(w: &ICoreWebView2, s: &crate::settings::Settings) -> Result<()>
         if s.block_ads {
             w.AddWebResourceRequestedFilter(all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         }
-        // Websites and our own pages see this as the preferred colours. Older engines lack it.
-        let scheme = match s.theme.as_str() {
-            "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-            "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-            _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
-        };
-        let _ = w.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()?.SetPreferredColorScheme(scheme));
+        color_scheme(w, s);
         w.Settings()?.cast::<ICoreWebView2Settings4>()?.SetIsPasswordAutosaveEnabled(s.save_passwords)
     }
 }

@@ -14,6 +14,7 @@ A small Windows web browser that uses less memory. It is written in Rust with a 
 - **Import** of bookmarks, history and searches from other browsers. Passwords are not imported.
 - **Videos resume** where you stopped.
 - **Light and dark theme**, or the same as Windows.
+- **Extensions.** Install Chrome extensions from a `.crx`, `.zip` or unpacked folder. Not every extension works.
 - **AI control (MCP)**, off by default. See below.
 
 ## Memory use

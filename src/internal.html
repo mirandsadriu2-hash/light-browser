@@ -50,7 +50,7 @@ const el = (tag, props = {}, ...kids) => {
 };
 const view = document.getElementById('view');
 const page = location.pathname.slice(1) || 'settings';
-const titles = { bookmarks: 'Bookmarks', history: 'History', import: 'Import', settings: 'Settings' };
+const titles = { bookmarks: 'Bookmarks', history: 'History', import: 'Import', extensions: 'Extensions', settings: 'Settings' };
 document.title = titles[page] || 'Light Browser';
 for (const [k, t] of Object.entries(titles)) {
   const a = el('a', { href: '/' + k, textContent: t });
@@ -175,6 +175,32 @@ const pages = {
     };
     on.imported = ({ text }) => { note.textContent = text; };
     send('sources');
+  },
+
+  extensions() {
+    const list = el('div'), note = el('p', { id: 'note' });
+    note.setAttribute('role', 'status');
+    view.append(
+      el('div', { className: 'bar' }, el('button', { textContent: 'Install from a file…', onclick() { note.textContent = ''; send('extensionFile'); } })),
+      note, list,
+      el('p', { textContent: 'Choose a .crx or .zip file, or the manifest.json of an unpacked extension. Most extensions made for Chrome work, but not all, and they do not update themselves: install the new version when there is one.' }),
+      el('p', { textContent: 'An extension can read the pages you open. Install only those you trust. Each one uses some memory.' }));
+    on.imported = ({ text }) => { note.textContent = text; };
+    on.extensions = ({ items }) => {
+      list.replaceChildren();
+      if (!items.length) list.append(el('p', { textContent: 'No extensions yet.' }));
+      for (const e of items) {
+        const box = el('input', { type: 'checkbox', checked: e.on, onchange() { this.disabled = true; send('extensionOn', { id: e.id, on: this.checked }); } });
+        const row = el('div', { className: 'row' },
+          el('span', { className: 't' }, el('b', { textContent: e.name }), ' ', el('small', { textContent: e.version })));
+        if (e.options && e.on) row.append(el('button', { textContent: 'Options', ariaLabel: 'Options for ' + e.name, onclick: () => send('extensionOptions', { id: e.id }) }));
+        row.append(el('label', { className: 'c' }, box, 'On'), el('button', { textContent: 'Remove', ariaLabel: 'Remove ' + e.name, onclick() {
+          if (confirm('Remove "' + e.name + '" and its data?')) send('extensionRemove', { id: e.id });
+        } }));
+        list.append(row);
+      }
+    };
+    send('extensions');
   },
 
   settings() {

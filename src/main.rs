@@ -10,12 +10,14 @@ mod address;
 mod ai;
 mod blocker;
 mod engine;
+mod extensions;
 mod import;
 mod internal;
 mod layout;
 mod mcp;
 mod memory;
 mod paint;
+mod popup;
 mod settings;
 mod sleep;
 mod store;
@@ -32,7 +34,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_GETMODIFY, EM_GETSEL, EM_SETCUEBANNER, EM_SETMODIFY, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{
+    SetWindowTheme, EM_GETMODIFY, EM_GETSEL, EM_SETCUEBANNER, EM_SETMODIFY, EM_SETSEL, TOOLTIPS_CLASSW, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_ENUMTOOLSW, TTM_GETTOOLCOUNT, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -136,8 +141,11 @@ pub struct App {
     session_key: String,
     /// The active page is bookmarked.
     pub starred: bool,
-    /// Widths of the quick access buttons.
+    /// Widths of the quick access and extension buttons.
     pub quick: Vec<i32>,
+    /// Window that shows the names of the symbols.
+    tip: HWND,
+    pub extensions: Vec<extensions::Extension>,
     pub list: suggest::List,
     pub shortcuts: Vec<store::Shortcut>,
     /// Site logos already decoded; `None` for sites without one.
@@ -153,6 +161,10 @@ pub struct App {
 impl App {
     pub fn tab(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
+    }
+    /// Those with a button.
+    pub fn shown_extensions(&self) -> impl Iterator<Item = &extensions::Extension> {
+        self.extensions.iter().filter(|e| e.info.on)
     }
     pub fn active_index(&self) -> usize {
         self.tabs.iter().position(|t| t.id == self.active).unwrap_or(0)
@@ -198,6 +210,8 @@ const WM_FILTERS: u32 = WM_APP + 3;
 pub const WM_AI: u32 = WM_APP + 4;
 /// Looks up Windows' own light or dark setting again.
 const WM_WINDOWS_THEME: u32 = WM_APP + 5;
+/// An extension was unpacked, or not: tab id in wparam, boxed result in lparam.
+pub const WM_EXTENSION: u32 = WM_APP + 6;
 
 /// Keyboard shortcuts and page events are posted as commands, so they run outside any callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,14 +249,19 @@ pub enum Cmd {
     RestoreTabs,
     /// Put the current page on the new tab page.
     AddShortcut,
+    ShowExtensions,
+    /// Ask for an extension file; the asking tab is in lparam.
+    InstallExtension,
+    /// Select the tab whose id is in lparam.
+    ShowTab,
 }
 
-const ALL: [Cmd; 24] = [
+const ALL: [Cmd; 27] = [
     Cmd::NewTab, Cmd::CloseTab, Cmd::NextTab, Cmd::PrevTab, Cmd::ReopenTab, Cmd::FocusAddress,
     Cmd::Back, Cmd::Forward, Cmd::Reload, Cmd::Downloads, Cmd::ToggleFullscreen, Cmd::EngineLost,
     Cmd::CloseTabId, Cmd::SelectNth, Cmd::SleepAll, Cmd::ToggleBookmark,
     Cmd::ShowBookmarks, Cmd::ShowHistory, Cmd::ShowImport, Cmd::ImportFile, Cmd::ShowSettings, Cmd::ToggleSiteAds,
-    Cmd::RestoreTabs, Cmd::AddShortcut,
+    Cmd::RestoreTabs, Cmd::AddShortcut, Cmd::ShowExtensions, Cmd::InstallExtension, Cmd::ShowTab,
 ];
 
 pub fn post(cmd: Cmd, arg: u64) {
@@ -308,6 +327,9 @@ fn run(cmd: Cmd, arg: u64) {
             }
         }
         Cmd::CloseTabId => close_tab(arg),
+        Cmd::ShowTab => select_tab(arg),
+        Cmd::ShowExtensions => open_internal("extensions"),
+        Cmd::InstallExtension => extensions::choose_file(arg),
         Cmd::NextTab | Cmd::PrevTab => {
             let next = with(|a| {
                 let n = a.tabs.len();
@@ -432,6 +454,7 @@ pub fn apply_settings(new: settings::Settings) {
     let Some((views, repaint)) = views else { return };
     if let Some(hwnd) = repaint {
         paint::set_theme(hwnd, &new.theme);
+        name_symbols();
     }
     for w in views {
         let _ = engine::configure(&w, &new);
@@ -548,17 +571,140 @@ pub fn load_and_show(url: String, background: bool) {
     }
 }
 
-/// The buttons beside the address field: symbol and name.
-pub const QUICK: [(&str, &str); 3] = [("\u{E735}", "Bookmarks"), ("\u{E81C}", "History"), ("\u{E774}", "Top sites")];
+/// The buttons beside the address field: symbol and name. The extensions' own follow.
+pub const QUICK: [(&str, &str); 4] =
+    [("\u{E735}", "Bookmarks"), ("\u{E81C}", "History"), ("\u{E774}", "Top sites"), ("\u{EA86}", "Extensions")];
+/// Where the extensions start.
+pub const EXTENSIONS: usize = 3;
 
-/// Measures them again. Call when the fonts change.
-fn measure_quick() {
+/// Counts and measures them again. Call when the screen scale or the extensions change.
+pub fn toolbar_changed() {
     with(|a| {
-        let l = a.layout();
-        let widths = paint::text_widths(a.hwnd, a.fonts.text, &QUICK.map(|q| q.1));
-        // Padding, symbol, gap, text, gap, arrow, padding.
-        a.quick = widths.into_iter().map(|w| w + l.px(11 + 16 + 7 + 6 + 10 + 10)).collect();
+        let n = QUICK.len() + a.shown_extensions().count();
+        a.quick = vec![a.layout().px(32); n];
     });
+    name_symbols();
+    redraw();
+}
+
+/// Tells Windows which name to show over which symbol.
+fn name_symbols() {
+    let Some((hwnd, tip, names)) = with(|a| {
+        let l = a.layout();
+        let mut names = Vec::new();
+        if !l.fullscreen {
+            let own = QUICK.iter().map(|q| q.1.to_string());
+            let all = own.chain(a.shown_extensions().map(|e| e.info.name.clone()));
+            names.extend(l.quick(&a.quick).into_iter().zip(all));
+            names.extend(l.keep().map(|r| (r, "This tab never sleeps while this is on".to_string())));
+        }
+        (a.hwnd, a.tip, names)
+    }) else {
+        return;
+    };
+    if tip.is_invalid() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowTheme(tip, if paint::is_dark() { w!("DarkMode_Explorer") } else { PCWSTR::null() }, None);
+        while SendMessageW(tip, TTM_GETTOOLCOUNT, None, None).0 > 0 {
+            let mut t = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, ..Default::default() };
+            if SendMessageW(tip, TTM_ENUMTOOLSW, Some(WPARAM(0)), Some(LPARAM(&mut t as *mut _ as isize))).0 == 0 {
+                break;
+            }
+            SendMessageW(tip, TTM_DELTOOLW, None, Some(LPARAM(&t as *const _ as isize)));
+        }
+        for (i, (r, name)) in names.into_iter().enumerate() {
+            let mut name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let t = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS,
+                hwnd,
+                uId: i + 1,
+                rect: to_rect(r),
+                lpszText: windows::core::PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&t as *const _ as isize)));
+        }
+    }
+}
+
+fn quick_click(i: usize) {
+    if i < EXTENSIONS {
+        return quick_menu(i);
+    }
+    let Some(Some(r)) = with(|a| a.layout().quick(&a.quick).get(i).copied()) else { return };
+    if i == EXTENSIONS {
+        return extensions_menu(r);
+    }
+    let info = with(|a| a.shown_extensions().nth(i - QUICK.len()).map(|e| e.info.clone())).flatten();
+    match info.as_ref().and_then(|e| e.popup_url()) {
+        Some(url) => popup::open(url, r),
+        // Nothing to open: show what else there is.
+        None => extension_menu(i),
+    }
+}
+
+/// Shows a menu under a toolbar button; 0 if nothing was chosen.
+fn pick(menu: HMENU, r: Rect) -> usize {
+    let Some(hwnd) = with(|a| a.hwnd) else { return 0 };
+    let mut at = POINT { x: r.x, y: r.y + r.h + 4 };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut at);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN, at.x, at.y, None, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        chosen as usize
+    }
+}
+
+/// All extensions, including those without room for a button.
+fn extensions_menu(r: Rect) {
+    let all = with(|a| a.shown_extensions().map(|e| e.info.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    unsafe {
+        for (i, e) in all.iter().enumerate() {
+            let state = if e.popup.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let _ = AppendMenuW(menu, state, i + 2, &menu_text(&e.name));
+        }
+        if all.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("(none yet)"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Add or manage extensions"));
+    }
+    match pick(menu, r) {
+        0 => {}
+        1 => run(Cmd::ShowExtensions, 0),
+        n => {
+            if let Some(url) = all.get(n - 2).and_then(|e| e.popup_url()) {
+                popup::open(url, r);
+            }
+        }
+    }
+}
+
+fn extension_menu(i: usize) {
+    let Some(at) = i.checked_sub(QUICK.len()) else { return };
+    let Some(Some((r, e))) = with(|a| {
+        let r = *a.layout().quick(&a.quick).get(i)?;
+        let e = a.shown_extensions().nth(at)?.info.clone();
+        Some((r, e))
+    }) else {
+        return;
+    };
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &menu_text(&e.name));
+        let state = if e.options.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let _ = AppendMenuW(menu, state, 1, w!("Options"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Manage extensions"));
+    }
+    match pick(menu, r) {
+        1 => extensions::open_options(&e.id),
+        2 => run(Cmd::ShowExtensions, 0),
+        _ => {}
+    }
 }
 
 fn quick_menu(i: usize) {
@@ -630,6 +776,7 @@ fn main_menu() {
         (Cmd::ShowBookmarks, w!("Manage bookmarks\tCtrl+Shift+O")),
         (Cmd::ShowHistory, w!("History\tCtrl+H")),
         (Cmd::ShowImport, w!("Import from another browser\u{2026}")),
+        (Cmd::ShowExtensions, w!("Extensions")),
         (Cmd::ShowSettings, w!("Settings")),
     ];
     unsafe {
@@ -1246,6 +1393,7 @@ fn relayout() {
             let _ = c.SetBounds(to_rect(l.page()));
         }
     }
+    name_symbols();
     redraw();
 }
 
@@ -1285,7 +1433,7 @@ fn apply_fonts() {
     }) {
         unsafe { SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
     }
-    measure_quick();
+    toolbar_changed();
 }
 
 // ---- input ----------------------------------------------------------------------------------
@@ -1368,7 +1516,7 @@ fn click(l: LPARAM) {
         Some((Hit::Ram, _)) => run(Cmd::SleepAll, 0),
         Some((Hit::Star, _)) => run(Cmd::ToggleBookmark, 0),
         Some((Hit::Menu, _)) => main_menu(),
-        Some((Hit::Quick(i), _)) => quick_menu(i),
+        Some((Hit::Quick(i), _)) => quick_click(i),
         Some((Hit::Shortcut(i), _)) => open_shortcut(i, unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0),
         _ => {}
     }
@@ -1428,6 +1576,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 internal::finished(wp.0 as u64, &text);
                 LRESULT(0)
             }
+            WM_EXTENSION => {
+                extensions::prepared(wp.0 as u64, *Box::from_raw(lp.0 as *mut Result<extensions::Ready, String>));
+                LRESULT(0)
+            }
             WM_AI => {
                 ai::run(*Box::from_raw(lp.0 as *mut ai::Job));
                 LRESULT(0)
@@ -1477,6 +1629,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == engine::TRY_AGAIN => {
+                let _ = KillTimer(Some(hwnd), engine::TRY_AGAIN);
+                engine::try_again();
+                LRESULT(0)
+            }
             WM_TIMER => {
                 tick();
                 LRESULT(0)
@@ -1485,6 +1642,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 match hit_at(lp) {
                     Some((Hit::Tab(_) | Hit::TabClose(_), Some(id))) => tab_menu(id),
                     Some((Hit::Shortcut(i), _)) => shortcut_menu(i),
+                    Some((Hit::Quick(i), _)) => extension_menu(i),
                     _ => {}
                 }
                 LRESULT(0)
@@ -1694,6 +1852,11 @@ fn main() -> windows::core::Result<()> {
             blocker::start(hwnd, data_dir.clone(), WM_FILTERS);
         }
         let dpi = GetDpiForWindow(hwnd) as i32;
+        let tip = CreateWindowExW(
+            WS_EX_TOPMOST, TOOLTIPS_CLASSW, None, WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+            0, 0, 0, 0, Some(hwnd), None, Some(instance), None,
+        );
+        let extensions = extensions::load(&store, &data_dir);
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 hwnd,
@@ -1718,6 +1881,8 @@ fn main() -> windows::core::Result<()> {
                 session_key: String::new(),
                 starred: false,
                 quick: Vec::new(),
+                tip: tip.unwrap_or_default(),
+                extensions,
                 list: Default::default(),
                 shortcuts: Vec::new(),
                 icons: Default::default(),
