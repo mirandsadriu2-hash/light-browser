@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Light Browser</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --fg: #1b1f24; --dim: #5f6770; --line: #dfe3e8; --field: #f3f5f7; --accent: #1669c9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #2b2b2e; --fg: #f0f0f2; --dim: #a4a4aa; --line: #434348; --field: #1c1c1e; --accent: #5aa9ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 "Segoe UI", sans-serif; }
+  main { max-width: 780px; margin: 0 auto; padding: 20px 24px 60px; }
+  nav { display: flex; gap: 20px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
+  nav a { padding: 8px 0; color: var(--dim); text-decoration: none; border-bottom: 2px solid transparent; }
+  nav a[aria-current] { color: var(--fg); border-color: var(--accent); }
+  h2 { font-size: 15px; font-weight: 600; margin: 26px 0 8px; }
+  p { margin: 6px 0; color: var(--dim); max-width: 62ch; }
+  input[type=text], input[type=search], input[type=number], select, button {
+    font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .bar { display: flex; gap: 8px; margin-bottom: 14px; }
+  .bar input { flex: 1; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .row > .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row a { color: inherit; text-decoration: none; }
+  .row a:hover { text-decoration: underline; }
+  .row small { color: var(--dim); }
+  .row button, .row select { padding: 2px 8px; font-size: 12px; }
+  .row select { max-width: 130px; }
+  .opt { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .opt input[type=number] { width: 84px; }
+  .opt span small { display: block; color: var(--dim); }
+  #note { color: var(--fg); min-height: 1.5em; }
+  label.c { display: inline-flex; gap: 6px; align-items: center; margin-right: 16px; }
+</style>
+<main>
+  <nav id="nav"></nav>
+  <div id="view"></div>
+</main>
+<script>
+'use strict';
+const send = (op, data = {}) => chrome.webview.postMessage(JSON.stringify({ op, ...data }));
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const view = document.getElementById('view');
+const page = location.pathname.slice(1) || 'settings';
+const titles = { bookmarks: 'Bookmarks', history: 'History', import: 'Import', settings: 'Settings' };
+document.title = titles[page] || 'Light Browser';
+for (const [k, t] of Object.entries(titles)) {
+  const a = el('a', { href: '/' + k, textContent: t });
+  if (k === page) a.setAttribute('aria-current', 'page');
+  document.getElementById('nav').append(a);
+}
+const on = {};
+chrome.webview.addEventListener('message', (e) => on[e.data.op] && on[e.data.op](e.data));
+
+const pages = {
+  bookmarks() {
+    const name = el('input', { type: 'text', placeholder: 'New folder name' });
+    const add = () => { if (name.value.trim()) send('folder', { title: name.value.trim() }); name.value = ''; };
+    name.onkeydown = (e) => e.key === 'Enter' && add();
+    const list = el('div');
+    view.append(el('div', { className: 'bar' }, name, el('button', { textContent: 'Add folder', onclick: add })), list);
+    on.bookmarks = ({ items }) => {
+      list.replaceChildren();
+      if (!items.length) list.append(el('p', { textContent: 'No bookmarks yet. Press Ctrl+D on a page, or import them from another browser.' }));
+      const folders = [];
+      const walk = (parent, depth, path) => {
+        for (const b of items.filter((b) => b.parent === parent)) {
+          if (!b.url) { folders.push([b.id, path + b.title]); walk(b.id, depth + 1, path + b.title + ' / '); }
+        }
+      };
+      walk(0, 0, '');
+      const show = (parent, depth) => {
+        for (const b of items.filter((b) => b.parent === parent)) {
+          const t = el('span', { className: 't' });
+          t.style.paddingLeft = depth * 20 + 'px';
+          t.append(b.url ? el('a', { href: b.url, textContent: b.title, title: b.url }) : el('b', { textContent: b.title }));
+          const move = el('select', { ariaLabel: 'Move ' + b.title });
+          move.append(el('option', { textContent: 'Move to…', value: '' }), el('option', { textContent: 'Top level', value: 0 }));
+          for (const [id, n] of folders) if (id !== b.id) move.append(el('option', { textContent: n, value: id }));
+          move.onchange = () => send('move', { id: b.id, parent: +move.value });
+          const rename = el('button', { textContent: 'Rename', onclick() {
+            const i = el('input', { type: 'text', value: b.title });
+            let done = false;
+            const save = (ok) => { if (done) return; done = true; if (ok && i.value.trim()) send('rename', { id: b.id, title: i.value.trim() }); else send('bookmarks'); };
+            i.onkeydown = (e) => { if (e.key === 'Enter') save(true); if (e.key === 'Escape') save(false); };
+            i.onblur = () => save(true);
+            t.replaceChildren(i); i.select();
+          } });
+          const del = el('button', { textContent: 'Delete', onclick() {
+            const inside = items.some((x) => x.parent === b.id);
+            if (!inside || confirm('Delete the folder "' + b.title + '" and everything in it?')) send('unbookmark', { id: b.id });
+          } });
+          list.append(el('div', { className: 'row' }, t, move, rename, del));
+          if (!b.url) show(b.id, depth + 1);
+        }
+      };
+      show(0, 0);
+    };
+    send('bookmarks');
+  },
+
+  history() {
+    const q = el('input', { type: 'search', placeholder: 'Search history', autofocus: true });
+    const tabs = el('div'), list = el('div'), more = el('button', { textContent: 'Show more', hidden: true });
+    let last = null, timer;
+    const load = (fresh) => { if (fresh) last = null; send('history', { q: q.value, before: last, fresh }); };
+    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => load(true), 150); };
+    more.onclick = () => load(false);
+    view.append(el('div', { className: 'bar' }, q, el('button', { textContent: 'Clear all history', onclick() {
+      if (confirm('Delete all history? This cannot be undone.')) send('clearHistory');
+    } })), tabs, list, more);
+    on.sessions = ({ items }) => {
+      tabs.replaceChildren();
+      if (items.length) tabs.append(el('h2', { textContent: 'Tabs from earlier' }));
+      for (const s of items) {
+        const names = s.tabs.map((t) => t.title || t.url);
+        const when = new Date(s.saved * 1000).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+        const count = s.tabs.length + (s.tabs.length === 1 ? ' tab' : ' tabs');
+        tabs.append(el('div', { className: 'row' }, el('small', { textContent: when }),
+          el('span', { className: 't', title: names.join('\n') }, count + ' ', el('small', { textContent: names.join(', ') })),
+          el('button', { textContent: 'Restore', ariaLabel: 'Restore ' + count, onclick() { this.disabled = true; send('restoreTabs', { id: s.id }); } }),
+          el('button', { textContent: 'Delete', onclick: () => send('forgetTabs', { id: s.id }) })));
+      }
+    };
+    send('sessions');
+    // Coming back to this page later: the list may have changed.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) send('sessions'); });
+    let day = '';
+    on.history = ({ items, fresh }) => {
+      if (fresh) { list.replaceChildren(); day = ''; }
+      if (fresh && !items.length) list.append(el('p', { textContent: q.value ? 'Nothing matches.' : 'No history yet.' }));
+      for (const h of items) {
+        const d = new Date(h.last * 1000), name = d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+        if (name !== day) { list.append(el('h2', { textContent: name })); day = name; }
+        const row = el('div', { className: 'row' },
+          el('small', { textContent: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }),
+          el('span', { className: 't' }, el('a', { href: h.url, title: h.url, textContent: h.title || h.url }), ' ', el('small', { textContent: h.url.split('/')[2] || '' })));
+        row.append(el('button', { textContent: 'Delete', onclick() { send('forget', { url: h.url }); row.remove(); } }));
+        list.append(row);
+        last = h.last;
+      }
+      more.hidden = items.length < 200;
+    };
+    load(true);
+  },
+
+  import() {
+    const books = el('input', { type: 'checkbox', checked: true }), hist = el('input', { type: 'checkbox', checked: true });
+    const list = el('div'), note = el('p', { id: 'note' });
+    note.setAttribute('role', 'status');
+    view.append(
+      el('div', {}, el('label', { className: 'c' }, books, 'Bookmarks'), el('label', { className: 'c' }, hist, 'History')),
+      list, note,
+      el('h2', { textContent: 'From a file' }),
+      el('p', { textContent: 'Any browser can export its bookmarks as an HTML file.' }),
+      el('button', { textContent: 'Choose a bookmarks file…', onclick() { send('importFile'); } }),
+      el('p', { textContent: 'Passwords, sign-ins and extensions are not imported. The other browser\u2019s data is only read, never changed.' }));
+    on.sources = ({ names }) => {
+      list.replaceChildren(el('h2', { textContent: 'From a browser' }));
+      if (!names.length) list.append(el('p', { textContent: 'No other browser was found for this Windows user.' }));
+      names.forEach((n, i) => list.append(el('div', { className: 'opt' }, el('span', { textContent: n }),
+        el('button', { textContent: 'Import', onclick() {
+          if (!books.checked && !hist.checked) { note.textContent = 'Choose bookmarks, history or both first.'; return; }
+          note.textContent = 'Importing from ' + n + '…';
+          send('import', { index: i, name: n, bookmarks: books.checked, history: hist.checked });
+        } }))));
+    };
+    on.imported = ({ text }) => { note.textContent = text; };
+    send('sources');
+  },
+
+  settings() {
+    const box = el('div'), note = el('p', { id: 'note' });
+    note.setAttribute('role', 'status');
+    view.append(box, note);
+    on.imported = ({ text }) => { note.textContent = text; };
+    const aiHelp = (exe) => {
+      const line = (name, text) => {
+        const i = el('input', { type: 'text', readOnly: true, value: text, ariaLabel: name });
+        return [el('p', { textContent: name }), el('div', { className: 'bar' }, i, el('button', { textContent: 'Copy', onclick() {
+          i.select(); document.execCommand('copy'); this.textContent = 'Copied';
+        } }))];
+      };
+      return [
+        el('p', { textContent: 'AI sees only tabs it opened itself and tabs you share: right-click a tab and choose “Let AI use this tab”. Those tabs show a robot. It uses the same sign-ins as you, but cannot fill in passwords or card details, or open your history and settings.' }),
+        ...line('For Claude Code, run this in a terminal:', 'claude mcp add --scope user light-browser -- "' + exe + '" --mcp'),
+        ...line('For other apps, add this MCP server:', JSON.stringify({ mcpServers: { 'light-browser': { command: exe, args: ['--mcp'] } } })),
+      ];
+    };
+    on.settings = ({ settings, engines, allowed, exe }) => {
+      const focused = document.activeElement && document.activeElement.id;
+      const save = (k, v) => { settings[k] = v; note.textContent = 'Saved.'; send('saveSettings', { settings }); };
+      const opt = (name, hint, input) => {
+        const text = el('span', {}, name);
+        if (hint) text.append(el('small', { textContent: hint }));
+        const l = el('label', { className: 'opt' }, text, input);
+        return l;
+      };
+      const num = (k, scale, min) => el('input', { type: 'number', id: k, min, value: settings[k] / scale, onchange(e) {
+        const v = Math.round(parseFloat(e.target.value) * scale);
+        if (v >= 0) save(k, v); else e.target.value = settings[k] / scale;
+      } });
+      const check = (k) => el('input', { type: 'checkbox', id: k, checked: settings[k], onchange: (e) => save(k, e.target.checked) });
+      const search = el('select', { id: 'search', onchange: (e) => save('search', e.target.value) });
+      for (const [k, n] of engines) search.append(el('option', { value: k, textContent: n, selected: k === settings.search }));
+      box.replaceChildren(
+        el('h2', { textContent: 'Sleeping tabs' }),
+        opt('Use less memory after (seconds)', 'The page keeps running.', num('rest', 1, 2)),
+        opt('Freeze after (seconds)', 'The page pauses and comes back instantly.', num('freeze', 1, 2)),
+        opt('Unload after (minutes)', 'The page is closed and reloads when you click its tab.', num('sleep', 60, 1)),
+        opt('Tabs kept loaded', 'Beyond this, the oldest unload sooner.', num('max_loaded', 1, 1)),
+        el('p', { textContent: 'Pinned tabs, sound, calls and downloads keep running. Tabs with text you typed are never unloaded.' }),
+        el('h2', { textContent: 'Ads and trackers' }),
+        opt('Block ads and trackers', 'Uses EasyList and EasyPrivacy, updated every few days.', check('block_ads')),
+        ...allowed.map((s) => el('div', { className: 'row' }, el('span', { className: 't', textContent: 'Ads allowed on ' + s }),
+          el('button', { textContent: 'Block again', onclick: () => send('blockAgain', { site: s }) }))),
+        el('h2', { textContent: 'General' }),
+        opt('Search with', '', search),
+        opt('Offer to save passwords', 'Kept on this PC by the page engine.', check('save_passwords')),
+        el('h2', { textContent: 'AI control' }),
+        opt('Let AI apps use this browser', 'Such as Claude. Only from this PC, and only while this is on.', check('ai_control')),
+        ...(settings.ai_control ? aiHelp(exe) : []),
+        el('h2', { textContent: 'Clear data' }),
+        el('button', { textContent: 'Delete cookies, cache and saved passwords', onclick() {
+          if (confirm('This signs you out of every site. Continue?')) { note.textContent = 'Deleting…'; send('clearSiteData'); }
+        } }));
+      if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
+    };
+    send('settings');
+  },
+};
+(pages[page] || pages.settings)();
+</script>
+</html>

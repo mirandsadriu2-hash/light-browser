@@ -1,0 +1,611 @@
+//! Draws the tab strip and toolbar with plain GDI.
+
+use std::cell::OnceCell;
+
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus::*;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed};
+
+use crate::layout::{Hit, Rect};
+use crate::{sleep, to_rect, with, App};
+
+struct Theme {
+    dark: bool,
+    strip: COLORREF,
+    bar: COLORREF,
+    field: COLORREF,
+    hover: COLORREF,
+    text: COLORREF,
+    dim: COLORREF,
+    /// Titles of frozen and sleeping tabs.
+    faint: COLORREF,
+    accent: COLORREF,
+    field_brush: HBRUSH,
+}
+
+const fn rgb(hex: u32) -> COLORREF {
+    COLORREF((hex >> 16) & 0xff | hex & 0xff00 | (hex & 0xff) << 16)
+}
+
+impl Theme {
+    fn load() -> Self {
+        let mut light = 1u32;
+        let mut size = 4u32;
+        unsafe {
+            let _ = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut light as *mut u32 as *mut _),
+                Some(&mut size),
+            );
+        }
+        let dark = light == 0;
+        let c = if dark {
+            [0x1e1f23, 0x35363b, 0x26272b, 0x47484e, 0xf0f0f2, 0xa6a7ad, 0x8ab4f8, 0x72737a]
+        } else {
+            [0xdfe3e8, 0xffffff, 0xeef1f4, 0xd0d6dd, 0x1b1f24, 0x5f6770, 0x1669c9, 0x969da6]
+        };
+        let field_brush = unsafe { CreateSolidBrush(rgb(c[2])) };
+        Theme {
+            dark,
+            strip: rgb(c[0]),
+            bar: rgb(c[1]),
+            field: rgb(c[2]),
+            hover: rgb(c[3]),
+            text: rgb(c[4]),
+            dim: rgb(c[5]),
+            accent: rgb(c[6]),
+            faint: rgb(c[7]),
+            field_brush,
+        }
+    }
+}
+
+thread_local! {
+    static THEME: OnceCell<Theme> = const { OnceCell::new() };
+}
+
+thread_local! {
+    static LOGO: Option<Icon> = Icon::new(include_bytes!("../assets/logo.png"));
+    /// GDI+ draws the smooth round corners; plain GDI leaves them jagged.
+    static SMOOTH: usize = {
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let mut token = 0;
+        unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+        token
+    };
+}
+
+fn theme<R>(f: impl FnOnce(&Theme) -> R) -> R {
+    THEME.with(|t| f(t.get_or_init(Theme::load)))
+}
+
+#[derive(Default)]
+pub struct Fonts {
+    pub text: HFONT,
+    icon: HFONT,
+    small_icon: HFONT,
+    title: HFONT,
+    letter: HFONT,
+}
+
+impl Fonts {
+    pub fn new(dpi: i32) -> Self {
+        let make = |size: i32, face: PCWSTR, quality: FONT_QUALITY| unsafe {
+            CreateFontW(
+                -size * dpi / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS, quality, 0, face,
+            )
+        };
+        Fonts {
+            text: make(13, w!("Segoe UI"), CLEARTYPE_QUALITY),
+            // ClearType tints thin symbols green and red.
+            icon: make(15, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
+            small_icon: make(10, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
+            title: make(36, w!("Segoe UI Light"), ANTIALIASED_QUALITY),
+            letter: make(16, w!("Segoe UI Semibold"), ANTIALIASED_QUALITY),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.text, self.icon, self.small_icon, self.title, self.letter] {
+            if !f.is_invalid() {
+                let _ = unsafe { DeleteObject(f.into()) };
+            }
+        }
+    }
+}
+
+/// A decoded site logo.
+pub struct Icon(*mut GpBitmap);
+
+impl Icon {
+    fn new(png: &[u8]) -> Option<Self> {
+        SMOOTH.with(|_| ());
+        let mut b = std::ptr::null_mut();
+        unsafe {
+            let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(png))?;
+            GdipCreateBitmapFromStream(&stream, &mut b);
+        }
+        (!b.is_null()).then_some(Icon(b))
+    }
+
+    unsafe fn draw(&self, dc: HDC, r: Rect) {
+        let mut g = std::ptr::null_mut();
+        GdipCreateFromHDC(dc, &mut g);
+        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        GdipDrawImageRectI(g, self.0 as *mut GpImage, r.x, r.y, r.w, r.h);
+        GdipDeleteGraphics(g);
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { GdipDisposeImage(self.0 as *mut GpImage) };
+    }
+}
+
+/// Decodes the logos about to be drawn.
+fn load_icons(a: &mut App) {
+    if a.icons.len() > 150 {
+        a.icons.clear();
+    }
+    let blank = a.active_tab().is_some_and(|t| t.url.is_empty());
+    let mut sites: Vec<String> = a.tabs.iter().filter_map(|t| crate::blocker::site(&t.url)).map(String::from).collect();
+    sites.extend(a.list.items.iter().filter_map(|s| crate::blocker::site(s.url.as_deref()?)).map(String::from));
+    if blank {
+        sites.extend(a.shortcuts.iter().map(|s| s.site.clone()));
+    }
+    for site in sites {
+        if !a.icons.contains_key(&site) {
+            let icon = a.store.icon(&site).and_then(|png| Icon::new(&png));
+            a.icons.insert(site, icon);
+        }
+    }
+}
+
+pub fn text_widths(hwnd: HWND, font: HFONT, texts: &[&str]) -> Vec<i32> {
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        let old = SelectObject(dc, font.into());
+        let widths = texts.iter().map(|t| {
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut size);
+            size.cx
+        });
+        let widths = widths.collect();
+        SelectObject(dc, old);
+        ReleaseDC(Some(hwnd), dc);
+        widths
+    }
+}
+
+fn icon_for<'a>(a: &'a App, url: &str) -> Option<&'a Icon> {
+    a.icons.get(crate::blocker::site(url)?)?.as_ref()
+}
+
+pub fn dark_title_bar(hwnd: HWND) {
+    let on = BOOL(theme(|t| t.dark) as i32);
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4) };
+}
+
+/// Makes Windows draw this program's menus dark when apps are dark. Windows has no public call
+/// for it; if a version lacks this one, menus simply stay light.
+pub fn dark_menus() {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    if !theme(|t| t.dark) {
+        return;
+    }
+    unsafe {
+        // GDI+ has an `Ok` of its own.
+        let Some(lib) = LoadLibraryW(w!("uxtheme.dll")).ok() else { return };
+        // SetPreferredAppMode, exported only by number.
+        if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(135 as *const u8)) {
+            const FORCE_DARK: i32 = 2;
+            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(FORCE_DARK);
+        }
+    }
+}
+
+pub fn round_window(hwnd: HWND) {
+    let round = DWMWCP_ROUND;
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4) };
+}
+
+/// A site's logo as a menu picture. The caller deletes it.
+pub fn menu_logo(a: &mut App, url: &str) -> Option<HBITMAP> {
+    let site = crate::blocker::site(url)?.to_string();
+    if !a.icons.contains_key(&site) {
+        let icon = a.store.icon(&site).and_then(|png| Icon::new(&png));
+        a.icons.insert(site.clone(), icon);
+    }
+    let icon = a.icons.get(&site)?.as_ref()?;
+    let size = 16 * a.dpi / 96;
+    // PixelFormat32bppPARGB: menus need the see-through parts premultiplied.
+    const FORMAT: i32 = 0xE200B;
+    unsafe {
+        let (mut b, mut g, mut out) = (std::ptr::null_mut(), std::ptr::null_mut(), HBITMAP::default());
+        GdipCreateBitmapFromScan0(size, size, 0, FORMAT, None, &mut b);
+        if b.is_null() {
+            return None;
+        }
+        GdipGetImageGraphicsContext(b as *mut GpImage, &mut g);
+        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        GdipDrawImageRectI(g, icon.0 as *mut GpImage, 0, 0, size, size);
+        GdipDeleteGraphics(g);
+        GdipCreateHBITMAPFromBitmap(b, &mut out, 0);
+        GdipDisposeImage(b as *mut GpImage);
+        (!out.is_invalid()).then_some(out)
+    }
+}
+
+pub fn paint_list(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        with(load_icons);
+        let mem = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, r.right.max(1), r.bottom.max(1));
+        let old = SelectObject(mem, bmp.into());
+        SetBkMode(mem, TRANSPARENT);
+        theme(|t| with(|a| draw_list(mem, a, t, r)));
+        let _ = BitBlt(dc, 0, 0, r.right, r.bottom, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe fn draw_list(dc: HDC, a: &App, t: &Theme, area: RECT) {
+    let px = |v: i32| v * a.dpi / 96;
+    let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+    fill(dc, area, t.bar);
+    for (i, s) in a.list.items.iter().enumerate() {
+        let r = crate::suggest::row(a, i, area.right);
+        let hovered = a.list.hover == Some(i);
+        if hovered || a.list.chosen == Some(i) {
+            round(dc, r, px(7), t.hover);
+        }
+        let at = Rect { x: r.x + px(11), y: r.y + (r.h - px(16)) / 2, w: px(16), h: px(16) };
+        match s.url.as_deref().map(|u| icon_for(a, u)) {
+            // A clock: searched before.
+            None => label(dc, "\u{E81C}", at, a.fonts.icon, t.dim, center),
+            Some(Some(icon)) => icon.draw(dc, at),
+            Some(None) => label(dc, "\u{E774}", at, a.fonts.icon, t.dim, center),
+        }
+        let remove = crate::suggest::remove_button(a, i, area.right);
+        let x = at.x + at.w + px(12);
+        let mut end = remove.x - px(8);
+        if let Some(site) = s.url.as_deref().and_then(crate::blocker::site) {
+            // The site on the right, so two pages with one title can be told apart.
+            let w = px(120).min((end - x) / 3);
+            label(dc, site, Rect { x: end - w, w, ..r }, a.fonts.text, t.dim, line | DT_RIGHT);
+            end -= w + px(10);
+        }
+        label(dc, &s.text, Rect { x, w: end - x, ..r }, a.fonts.text, t.text, line);
+        if hovered {
+            if a.list.on_remove {
+                round(dc, remove, remove.h / 2, t.bar);
+            }
+            label(dc, "\u{E711}", remove, a.fonts.small_icon, t.text, center);
+        }
+    }
+}
+
+pub fn color_edit(dc: HDC) -> LRESULT {
+    theme(|t| unsafe {
+        SetTextColor(dc, t.text);
+        SetBkColor(dc, t.field);
+        LRESULT(t.field_brush.0 as isize)
+    })
+}
+
+unsafe fn fill(dc: HDC, r: RECT, color: COLORREF) {
+    let b = CreateSolidBrush(color);
+    FillRect(dc, &r, b);
+    let _ = DeleteObject(b.into());
+}
+
+unsafe fn round(dc: HDC, r: Rect, radius: i32, color: COLORREF) {
+    shape(dc, r, radius, color, None);
+}
+
+/// A rounded rectangle, filled, or outlined if `line` gives a width.
+unsafe fn shape(dc: HDC, r: Rect, radius: i32, color: COLORREF, line: Option<i32>) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    SMOOTH.with(|_| ());
+    let c = color.0;
+    let argb = 0xff00_0000 | (c & 0xff) << 16 | c & 0xff00 | (c >> 16) & 0xff;
+    let (mut g, mut path) = (std::ptr::null_mut(), std::ptr::null_mut());
+    GdipCreateFromHDC(dc, &mut g);
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipCreatePath(FillModeAlternate, &mut path);
+    // Pixel edges for a fill; the middle of the line for an outline.
+    let inset = line.map_or(-0.5, |w| w as f32 / 2.0 - 0.5);
+    let (x, y) = (r.x as f32 + inset, r.y as f32 + inset);
+    let (w, h) = (r.w as f32 - 1.0 - 2.0 * inset, r.h as f32 - 1.0 - 2.0 * inset);
+    let d = (radius as f32 * 2.0).min(w).min(h);
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    match line {
+        None => {
+            let mut b = std::ptr::null_mut();
+            GdipCreateSolidFill(argb, &mut b);
+            GdipFillPath(g, b as *mut GpBrush, path);
+            GdipDeleteBrush(b as *mut GpBrush);
+        }
+        Some(width) => {
+            let mut p = std::ptr::null_mut();
+            GdipCreatePen1(argb, width as f32, UnitPixel, &mut p);
+            GdipDrawPath(g, p, path);
+            GdipDeletePen(p);
+        }
+    }
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+unsafe fn label(dc: HDC, text: &str, r: Rect, font: HFONT, color: COLORREF, format: DRAW_TEXT_FORMAT) {
+    let mut s: Vec<u16> = text.encode_utf16().collect();
+    if s.is_empty() || r.w <= 0 {
+        return;
+    }
+    let old = SelectObject(dc, font.into());
+    SetTextColor(dc, color);
+    DrawTextW(dc, &mut s, &mut to_rect(r), format | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+pub fn paint(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        with(load_icons);
+        // Drawn off-screen first, against flicker. Below the toolbar only if no page covers it.
+        let chrome = with(|a| {
+            let l = a.layout();
+            if a.active_tab().is_some_and(|t| t.controller.is_none()) { l.height } else { l.chrome_h() }
+        })
+        .unwrap_or(0);
+        if chrome > 0 && r.right > 0 {
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, r.right, chrome);
+            let old = SelectObject(mem, bmp.into());
+            SetBkMode(mem, TRANSPARENT);
+            theme(|t| {
+                with(|a| {
+                    draw_empty_page(mem, a, t);
+                    if a.fullscreen.is_none() {
+                        draw_chrome(mem, a, t);
+                    }
+                })
+            });
+            let _ = BitBlt(dc, 0, 0, r.right, chrome, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe fn draw_empty_page(dc: HDC, a: &App, t: &Theme) {
+    let Some(tab) = a.active_tab().filter(|t| t.controller.is_none()) else { return };
+    let page = a.layout().page();
+    fill(dc, to_rect(page), t.field);
+    let text = match &tab.error {
+        Some(e) => e.as_str(),
+        None if tab.url.is_empty() => return draw_new_tab(dc, a, t),
+        None => "Loading\u{2026}",
+    };
+    let r = Rect { x: page.x + 20, y: page.y + page.h / 3, w: page.w - 40, h: page.h / 2 };
+    label(dc, text, r, a.fonts.text, t.dim, DT_CENTER | DT_WORDBREAK);
+}
+
+unsafe fn draw_new_tab(dc: HDC, a: &App, t: &Theme) {
+    let l = a.layout();
+    let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+
+    let logo = l.logo();
+    let name = "Light Browser";
+    let (mark, gap) = (l.px(56), l.px(18));
+    let mut size = SIZE::default();
+    let old = SelectObject(dc, a.fonts.title.into());
+    let _ = GetTextExtentPoint32W(dc, &name.encode_utf16().collect::<Vec<_>>(), &mut size);
+    SelectObject(dc, old);
+    let x = (l.width - mark - gap - size.cx) / 2;
+    let badge = Rect { x, y: logo.y + (logo.h - mark) / 2, w: mark, h: mark };
+    LOGO.with(|i| {
+        if let Some(i) = i {
+            i.draw(dc, badge);
+        }
+    });
+    label(dc, name, Rect { x: x + mark + gap, w: size.cx + l.px(4), ..logo }, a.fonts.title, t.text, DT_VCENTER | DT_SINGLELINE);
+
+    // Letters for sites whose logo is not known yet.
+    const COLORS: [u32; 6] = [0x3b7ddd, 0x2e8b57, 0xb0503c, 0x8a55c7, 0xa87412, 0x24858f];
+    for (i, s) in a.shortcuts.iter().enumerate() {
+        let r = l.shortcut(i);
+        let hovered = a.hover == Some(Hit::Shortcut(i));
+        if hovered {
+            round(dc, Rect { x: r.x + l.px(4), w: r.w - l.px(8), ..r }, l.px(12), t.bar);
+        }
+        let d = l.px(48);
+        let disc = Rect { x: r.x + (r.w - d) / 2, y: r.y + l.px(12), w: d, h: d };
+        round(dc, disc, d / 2, if hovered { t.hover } else { t.bar });
+        let inner = |s: i32| Rect { x: disc.x + (d - s) / 2, y: disc.y + (d - s) / 2, w: s, h: s };
+        match a.icons.get(&s.site).and_then(Option::as_ref) {
+            Some(icon) => icon.draw(dc, inner(l.px(24))),
+            None => {
+                let sum: usize = s.site.bytes().map(usize::from).sum();
+                let c = inner(l.px(30));
+                round(dc, c, c.h / 2, rgb(COLORS[sum % COLORS.len()]));
+                let first: String = s.title.chars().take(1).flat_map(char::to_uppercase).collect();
+                label(dc, &first, c, a.fonts.letter, rgb(0xffffff), center);
+            }
+        }
+        let text = Rect { x: r.x + l.px(8), y: disc.y + d + l.px(8), w: r.w - l.px(16), h: l.px(22) };
+        label(dc, &s.title, text, a.fonts.text, t.text, center | DT_END_ELLIPSIS);
+    }
+}
+
+unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
+    let l = a.layout();
+    let active = a.active_index();
+    let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    fill(dc, RECT { left: 0, top: 0, right: l.width, bottom: l.strip_h() }, t.strip);
+    fill(dc, RECT { left: 0, top: l.strip_h(), right: l.width, bottom: l.chrome_h() }, t.bar);
+
+    for (i, tab) in a.tabs.iter().enumerate() {
+        let r = l.tab(i);
+        let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h)) if h == i);
+        if i == active || hovered {
+            let body = Rect { w: r.w - l.px(2), ..r };
+            if i == active {
+                round(dc, body, l.px(9), t.bar);
+                // Square off the bottom so the tab joins the toolbar.
+                fill(dc, to_rect(Rect { y: body.y + body.h - l.px(10), h: l.px(10), ..body }), t.bar);
+            } else {
+                round(dc, Rect { h: body.h - l.px(4), ..body }, l.px(8), t.hover);
+            }
+        } else if i + 1 != active && i + 1 != a.tabs.len() {
+            // A thin line between two quiet tabs.
+            fill(dc, to_rect(Rect { x: r.x + r.w - l.px(1), y: r.y + l.px(8), w: l.px(1), h: l.px(15) }), t.hover);
+        }
+        if tab.loading {
+            fill(dc, to_rect(Rect { x: r.x + l.px(12), y: r.y + r.h - l.px(3), w: (r.w - l.px(26)).max(0), h: l.px(2) }), t.accent);
+        }
+        let close = l.tab_close(i, i == active);
+        let pad = l.px(if r.w < l.px(50) { 4 } else { 12 });
+        let end = close.map_or(r.x + r.w - l.px(6), |c| c.x);
+        let mut start = r.x + pad;
+        let logo = icon_for(a, &tab.url);
+        if let Some(icon) = logo {
+            let s = l.px(16);
+            // Alone in a narrow tab, the logo goes in the middle.
+            let x = if r.w < l.px(50) && close.is_none() { r.x + (r.w - s) / 2 } else { start };
+            icon.draw(dc, Rect { x, y: r.y + (r.h - s) / 2, w: s, h: s });
+            start = x + s + l.px(8);
+        }        // Robot (AI may use it), pin, moon (asleep) or speaker (playing).
+        let mark = match () {
+            _ if tab.ai => "\u{E99A}",
+            _ if tab.pinned => "\u{E718}",
+            _ if tab.asleep() => "\u{E708}",
+            _ if tab.audio => "\u{E767}",
+            _ => "",
+        };
+        if !mark.is_empty() && r.w > l.px(70) {
+            let color = if tab.ai { t.accent } else { t.dim };
+            label(dc, mark, Rect { x: start, w: l.px(12), ..r }, a.fonts.small_icon, color, center);
+            start += l.px(16);
+        }
+        let color = match () {
+            _ if i == active => t.text,
+            _ if tab.asleep() || tab.stage == sleep::Stage::Frozen => t.faint,
+            _ => t.dim,
+        };
+        label(
+            dc, tab.label(), Rect { x: start, w: end - start, ..r }, a.fonts.text, color,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if let Some(c) = close {
+            if a.hover == Some(Hit::TabClose(i)) {
+                round(dc, c, c.h / 2, if i == active { t.hover } else { t.bar });
+            }
+            label(dc, "\u{E711}", c, a.fonts.small_icon, t.text, center);
+        }
+    }
+
+    let tab = a.active_tab();
+    let loading = tab.is_some_and(|t| t.loading);
+    let buttons = [
+        (l.new_tab(), Hit::NewTab, "\u{E710}", true),
+        (l.back(), Hit::Back, "\u{E72B}", tab.is_some_and(|t| t.can_back())),
+        (l.forward(), Hit::Forward, "\u{E72A}", tab.is_some_and(|t| t.can_forward())),
+        (l.reload(), Hit::Reload, if loading { "\u{E711}" } else { "\u{E72C}" }, tab.is_some_and(|t| !t.url.is_empty())),
+        (l.downloads(), Hit::Downloads, "\u{E896}", true),
+        (l.menu(), Hit::Menu, "\u{E712}", true),
+    ];
+    for (r, hit, glyph, enabled) in buttons {
+        if enabled && a.hover == Some(hit) {
+            round(dc, r, r.h / 2, t.hover);
+        }
+        let color = match () {
+            _ if !enabled => t.hover,
+            _ => t.text,
+        };
+        label(dc, glyph, r, a.fonts.icon, color, center);
+    }
+    if a.hover == Some(Hit::Ram) {
+        round(dc, l.ram(), l.ram().h / 2, t.hover);
+    }
+    label(dc, &format!("{} MB", a.ram_mb), l.ram(), a.fonts.text, t.dim, center);
+
+    let field = l.address();
+    round(dc, field, field.h / 2, t.field);
+    if GetFocus() == a.edit {
+        shape(dc, field, field.h / 2, t.accent, Some(l.px(2)));
+    }
+    let url = tab.map_or("", |t| t.url.as_str());
+    let symbol = match () {
+        _ if url.is_empty() => "\u{E721}",
+        _ if url.starts_with("https://") => "\u{E72E}",
+        _ => "\u{E946}",
+    };
+    label(dc, symbol, l.address_icon(), a.fonts.icon, t.dim, center);
+    if crate::store::is_web(url) && !url.starts_with(crate::internal::ORIGIN) {
+        let r = l.star();
+        if a.hover == Some(Hit::Star) {
+            round(dc, r, r.h / 2, t.hover);
+        }
+        let (glyph, color) = if a.starred { ("\u{E735}", t.accent) } else { ("\u{E734}", t.dim) };
+        label(dc, glyph, r, a.fonts.icon, color, center);
+    }
+
+    for (i, r) in l.quick(&a.quick).into_iter().enumerate() {
+        let (symbol, name) = crate::QUICK[i];
+        round(dc, r, r.h / 2, if a.hover == Some(Hit::Quick(i)) { t.hover } else { t.field });
+        let at = Rect { x: r.x + l.px(11), w: l.px(16), ..r };
+        label(dc, symbol, at, a.fonts.icon, t.accent, center);
+        let arrow = Rect { x: r.x + r.w - l.px(20), w: l.px(10), ..r };
+        let x = at.x + at.w + l.px(7);
+        label(dc, name, Rect { x, w: arrow.x - x, ..r }, a.fonts.text, t.text, DT_VCENTER | DT_SINGLELINE);
+        label(dc, "\u{E70D}", arrow, a.fonts.small_icon, t.dim, center);
+    }
+    let zoomed = IsZoomed(a.hwnd).as_bool();
+    for (r, hit, glyph) in [
+        (l.minimize(), Hit::Minimize, "\u{E921}"),
+        (l.maximize(), Hit::Maximize, if zoomed { "\u{E923}" } else { "\u{E922}" }),
+        (l.close(), Hit::Close, "\u{E8BB}"),
+    ] {
+        let hovered = a.hover == Some(hit);
+        if hovered {
+            fill(dc, to_rect(r), if hit == Hit::Close { rgb(0xc42b1c) } else { t.hover });
+        }
+        label(dc, glyph, r, a.fonts.small_icon, if hovered && hit == Hit::Close { rgb(0xffffff) } else { t.text }, center);
+    }
+}
