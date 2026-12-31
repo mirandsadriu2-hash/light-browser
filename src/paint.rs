@@ -635,6 +635,20 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         label(dc, glyph, r, a.fonts.icon, color, center);
     }
 
+    if let (Some(r), Some(id)) = (l.install(), crate::extensions::store_id(url)) {
+        let hovered = a.hover == Some(Hit::Install);
+        let (text, fresh) = match () {
+            _ if a.getting.is_some() => ("Getting it\u{2026}", false),
+            _ if a.extensions.iter().any(|e| e.info.id == id) => ("Installed", false),
+            _ => ("Install extension", true),
+        };
+        round(dc, r, r.h / 2, if fresh { t.accent } else if hovered { t.hover } else { t.bar });
+        if fresh && hovered {
+            shape(dc, r, r.h / 2, t.text, Some(l.px(1)));
+        }
+        label(dc, text, r, a.fonts.text, if fresh { t.field } else { t.text }, center);
+    }
+
     let quick = l.quick(&a.quick);
     // One shape behind the extensions, so their place is clear even with none installed.
     if let (Some(first), Some(last)) = (quick.get(crate::EXTENSIONS), quick.last()) {

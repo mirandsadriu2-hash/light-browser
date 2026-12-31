@@ -31,7 +31,7 @@ pub fn response(env: &ICoreWebView2Environment) -> Result<ICoreWebView2WebResour
     }
 }
 
-fn sources() -> Vec<import::Source> {
+pub fn sources() -> Vec<import::Source> {
     let dir = |k| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
     import::find(&dir("LOCALAPPDATA"), &dir("APPDATA"))
 }
@@ -163,6 +163,9 @@ pub fn message(id: u64, text: &str) {
         "importFile" => crate::post(crate::Cmd::ImportFile, id),
         "extensions" => extensions::list(id),
         "extensionFile" => crate::post(crate::Cmd::InstallExtension, id),
+        "extensionsElsewhere" => extensions::list_elsewhere(id),
+        "extensionImport" => extensions::import(id, s("id"), s("from")),
+        "extensionStore" => extensions::open_store(s("q")),
         "extensionOn" => extensions::turn(id, s("id"), m["on"] == true),
         "extensionRemove" => extensions::remove(id, s("id")),
         "extensionOptions" => extensions::open_options(s("id")),

@@ -56,7 +56,7 @@ pub fn find(local: &Path, roaming: &Path) -> Vec<Source> {
     out
 }
 
-fn subfolders(p: &Path) -> Vec<PathBuf> {
+pub fn subfolders(p: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 

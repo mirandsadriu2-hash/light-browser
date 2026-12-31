@@ -27,6 +27,8 @@ pub enum Hit {
     Address,
     Ram,
     Star,
+    /// Install the extension this store page is about.
+    Install,
     Downloads,
     Menu,
     Minimize,
@@ -48,6 +50,8 @@ pub struct Layout {
     pub fullscreen: bool,
     /// Sites on the new tab page; 0 when a website is showing.
     pub shortcuts: usize,
+    /// The page is about an extension, so there is an install button.
+    pub install: bool,
 }
 
 impl Layout {
@@ -123,6 +127,12 @@ impl Layout {
         let a = self.address();
         Rect { x: a.x + a.w - self.px(32), y: a.y + self.px(3), w: self.px(28), h: self.px(28) }
     }
+    /// Before the star, on store pages.
+    pub fn install(&self) -> Option<Rect> {
+        let s = self.star();
+        let w = self.px(130);
+        (self.install && self.address().w >= self.px(300)).then_some(Rect { x: s.x - w - self.px(2), w, ..s })
+    }
     /// The RAM counter.
     pub fn ram(&self) -> Rect {
         Rect { w: self.px(64), ..self.button(self.width - self.px(74 + 66)) }
@@ -147,7 +157,9 @@ impl Layout {
     pub fn address_text(&self) -> Rect {
         let a = self.address();
         let h = self.px(20);
-        Rect { x: a.x + self.px(38), y: a.y + (a.h - h) / 2, w: (a.w - self.px(38 + 36)).max(0), h }
+        let end = self.install().map_or(a.x + a.w - self.px(36), |r| r.x - self.px(6));
+        let x = a.x + self.px(38);
+        Rect { x, y: a.y + (a.h - h) / 2, w: (end - x).max(0), h }
     }
     /// The quick access buttons, given their widths, at the right end of the row. Those that do
     /// not fit are left out, last ones first.
@@ -210,6 +222,9 @@ impl Layout {
                 return Some(Hit::Tab(i));
             }
         }
+        if self.install().is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Install);
+        }
         [
             (self.new_tab(), Hit::NewTab),
             (self.back(), Hit::Back),
@@ -240,7 +255,7 @@ mod tests {
     use super::*;
 
     fn l(tabs: usize, dpi: i32) -> Layout {
-        Layout { dpi, width: 1200, height: 800, tabs, fullscreen: false, shortcuts: 0 }
+        Layout { dpi, width: 1200, height: 800, tabs, fullscreen: false, shortcuts: 0, install: false }
     }
 
     #[test]
@@ -301,6 +316,11 @@ mod tests {
         assert!(big.address().w <= 620);
         let s = big.star();
         assert_eq!(big.hit(s.x + 5, s.y + 5, 0, &[]), Some(Hit::Star));
+        let store = Layout { install: true, ..big };
+        let r = store.install().unwrap();
+        assert!(store.address_text().x + store.address_text().w <= r.x && r.x + r.w <= store.star().x);
+        assert_eq!(store.hit(r.x + 5, r.y + 5, 0, &[]), Some(Hit::Install));
+        assert!(Layout { width: 420, ..store }.install().is_none());
     }
 
     #[test]

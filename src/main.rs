@@ -146,6 +146,10 @@ pub struct App {
     /// Window that shows the names of the symbols.
     tip: HWND,
     pub extensions: Vec<extensions::Extension>,
+    /// The extension being fetched from the store.
+    pub getting: Option<String>,
+    /// The tab on screen shows an extension in the store.
+    installable: bool,
     pub list: suggest::List,
     pub shortcuts: Vec<store::Shortcut>,
     /// Site logos already decoded; `None` for sites without one.
@@ -182,6 +186,7 @@ impl App {
             tabs: self.tabs.len(),
             fullscreen: self.fullscreen.is_some(),
             shortcuts: if self.active_tab().is_some_and(|t| t.url.is_empty()) { self.shortcuts.len() } else { 0 },
+            install: self.installable,
         }
     }
 }
@@ -212,6 +217,8 @@ pub const WM_AI: u32 = WM_APP + 4;
 const WM_WINDOWS_THEME: u32 = WM_APP + 5;
 /// An extension was unpacked, or not: tab id in wparam, boxed result in lparam.
 pub const WM_EXTENSION: u32 = WM_APP + 6;
+/// Shows a message: boxed String in lparam.
+pub const WM_TELL: u32 = WM_APP + 7;
 
 /// Keyboard shortcuts and page events are posted as commands, so they run outside any callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1288,13 +1295,18 @@ pub fn sync_address(force: bool) {
     if force {
         suggest::hide();
     }
-    let Some((edit, url)) = with(|a| {
+    let Some((edit, url, moved)) = with(|a| {
         let url = a.active_tab().map(|t| t.url.clone()).unwrap_or_default();
         a.starred = a.store.is_bookmarked(&url);
-        (a.edit, url)
+        let store = extensions::store_id(&url).is_some();
+        let moved = std::mem::replace(&mut a.installable, store) != store;
+        (a.edit, url, moved)
     }) else {
         return;
     };
+    if moved {
+        relayout();
+    }
     unsafe {
         let typing = GetFocus() == edit && SendMessageW(edit, EM_GETMODIFY, None, None).0 != 0;
         if force || !typing {
@@ -1515,6 +1527,18 @@ fn click(l: LPARAM) {
         Some((Hit::Downloads, _)) => run(Cmd::Downloads, 0),
         Some((Hit::Ram, _)) => run(Cmd::SleepAll, 0),
         Some((Hit::Star, _)) => run(Cmd::ToggleBookmark, 0),
+        Some((Hit::Install, _)) => {
+            let at = with(|a| {
+                let t = a.active_tab()?;
+                let ext = extensions::store_id(&t.url)?;
+                Some((t.id, a.extensions.iter().any(|e| e.info.id == ext)))
+            });
+            match at.flatten() {
+                Some((_, true)) => run(Cmd::ShowExtensions, 0),
+                Some((id, false)) => extensions::from_store(id),
+                None => {}
+            }
+        }
         Some((Hit::Menu, _)) => main_menu(),
         Some((Hit::Quick(i), _)) => quick_click(i),
         Some((Hit::Shortcut(i), _)) => open_shortcut(i, unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0),
@@ -1578,6 +1602,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_EXTENSION => {
                 extensions::prepared(wp.0 as u64, *Box::from_raw(lp.0 as *mut Result<extensions::Ready, String>));
+                LRESULT(0)
+            }
+            WM_TELL => {
+                let text = Box::from_raw(lp.0 as *mut String);
+                MessageBoxW(Some(hwnd), &HSTRING::from(text.as_str()), &HSTRING::from(APP_NAME), MB_OK | MB_ICONINFORMATION);
                 LRESULT(0)
             }
             WM_AI => {
@@ -1883,6 +1912,8 @@ fn main() -> windows::core::Result<()> {
                 quick: Vec::new(),
                 tip: tip.unwrap_or_default(),
                 extensions,
+                getting: None,
+                installable: false,
                 list: Default::default(),
                 shortcuts: Vec::new(),
                 icons: Default::default(),

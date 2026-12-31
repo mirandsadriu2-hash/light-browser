@@ -178,15 +178,39 @@ const pages = {
   },
 
   extensions() {
-    const list = el('div'), note = el('p', { id: 'note' });
+    const list = el('div'), other = el('div'), note = el('p', { id: 'note' });
     note.setAttribute('role', 'status');
+    const q = el('input', { type: 'search', placeholder: 'Search the Chrome Web Store', autofocus: true });
+    const search = () => send('extensionStore', { q: q.value });
+    q.onkeydown = (e) => e.key === 'Enter' && search();
+    let mine = [], found = [];
+    const showOther = () => {
+      other.replaceChildren();
+      if (found.length) other.append(el('h2', { textContent: 'From another browser' }));
+      for (const e of found) {
+        const have = mine.find((m) => m.id === e.id);
+        const same = have && have.version === e.version;
+        other.append(el('div', { className: 'row' },
+          el('span', { className: 't' }, el('b', { textContent: e.name }), ' ', el('small', { textContent: e.version + ', from ' + e.from })),
+          el('button', { textContent: same ? 'Installed' : have ? 'Update' : 'Import', disabled: !!same, ariaLabel: 'Import ' + e.name, onclick() {
+            note.textContent = 'Copying ' + e.name + '…';
+            send('extensionImport', { id: e.id, from: e.from });
+          } })));
+      }
+    };
     view.append(
-      el('div', { className: 'bar' }, el('button', { textContent: 'Install from a file…', onclick() { note.textContent = ''; send('extensionFile'); } })),
-      note, list,
-      el('p', { textContent: 'Choose a .crx or .zip file, or the manifest.json of an unpacked extension. Most extensions made for Chrome work, but not all, and they do not update themselves: install the new version when there is one.' }),
+      el('div', { className: 'bar' }, q, el('button', { textContent: 'Search', onclick: search }),
+        el('button', { textContent: 'Install from a file…', onclick() { note.textContent = ''; send('extensionFile'); } })),
+      el('p', { textContent: 'On an extension’s page in the store, press “Install extension” in the address field.' }),
+      note, list, other,
+      el('h2', { textContent: 'Good to know' }),
+      el('p', { textContent: 'Most extensions made for Chrome work, but not all, and they do not update themselves: install the new version when there is one. A file can be a .crx, a .zip or the manifest.json of an unpacked extension.' }),
       el('p', { textContent: 'An extension can read the pages you open. Install only those you trust. Each one uses some memory.' }));
     on.imported = ({ text }) => { note.textContent = text; };
+    on.elsewhere = ({ items }) => { found = items; showOther(); };
     on.extensions = ({ items }) => {
+      mine = items;
+      showOther();
       list.replaceChildren();
       if (!items.length) list.append(el('p', { textContent: 'No extensions yet.' }));
       for (const e of items) {
@@ -201,6 +225,9 @@ const pages = {
       }
     };
     send('extensions');
+    send('extensionsElsewhere');
+    // Coming back from the store: the list may have changed.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) send('extensions'); });
   },
 
   settings() {
