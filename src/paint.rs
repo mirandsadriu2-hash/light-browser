@@ -120,7 +120,6 @@ pub struct Fonts {
     pub text: HFONT,
     icon: HFONT,
     small_icon: HFONT,
-    check: HFONT,
     title: HFONT,
     letter: HFONT,
 }
@@ -138,7 +137,6 @@ impl Fonts {
             // ClearType tints thin symbols green and red.
             icon: make(15, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
             small_icon: make(10, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
-            check: make(13, w!("Segoe MDL2 Assets"), ANTIALIASED_QUALITY),
             title: make(36, w!("Segoe UI Light"), ANTIALIASED_QUALITY),
             letter: make(16, w!("Segoe UI Semibold"), ANTIALIASED_QUALITY),
         }
@@ -147,7 +145,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.text, self.icon, self.small_icon, self.check, self.title, self.letter] {
+        for f in [self.text, self.icon, self.small_icon, self.title, self.letter] {
             if !f.is_invalid() {
                 let _ = unsafe { DeleteObject(f.into()) };
             }
@@ -513,7 +511,7 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
 
     for (i, tab) in a.tabs.iter().enumerate() {
         let r = l.tab(i);
-        let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h) | Hit::TabKeep(h)) if h == i);
+        let hovered = matches!(a.hover, Some(Hit::Tab(h) | Hit::TabClose(h)) if h == i);
         if i == active || hovered {
             let body = Rect { w: r.w - l.px(2), ..r };
             if i == active {
@@ -532,8 +530,7 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         }
         let close = l.tab_close(i, i == active);
         let pad = l.px(if r.w < l.px(50) { 4 } else { 12 });
-        let keep = l.tab_keep(i, i == active);
-        let end = keep.or(close).map_or(r.x + r.w - l.px(6), |c| c.x);
+        let end = close.map_or(r.x + r.w - l.px(6), |c| c.x);
         let mut start = r.x + pad;
         let mut draw_logo = |icon: &Icon| {
             let s = l.px(16);
@@ -548,18 +545,17 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         } else if let Some(icon) = icon_for(a, &tab.url) {
             draw_logo(icon);
         }
-        // Robot (AI may use it), pin, tick (kept active, no room for the checkbox), moon (asleep)
-        // or speaker (playing).
+        // Robot (AI may use it), pin, tick (kept active), moon (asleep) or speaker (playing).
         let mark = match () {
             _ if tab.ai => "\u{E99A}",
             _ if tab.pinned => "\u{E718}",
-            _ if tab.keep && keep.is_none() => "\u{E73E}",
+            _ if tab.keep => "\u{E73E}",
             _ if tab.asleep() => "\u{E708}",
             _ if tab.audio => "\u{E767}",
             _ => "",
         };
         if !mark.is_empty() && r.w > l.px(70) {
-            let color = if tab.ai { t.accent } else { t.dim };
+            let color = if tab.ai || (tab.keep && !tab.pinned) { t.accent } else { t.dim };
             label(dc, mark, Rect { x: start, w: l.px(12), ..r }, a.fonts.small_icon, color, center);
             start += l.px(16);
         }
@@ -568,17 +564,10 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
             _ if tab.asleep() || tab.stage == sleep::Stage::Frozen => t.faint,
             _ => t.dim,
         };
-        // Pointing at the checkbox says what it is for.
-        let on_keep = a.hover == Some(Hit::TabKeep(i));
-        let title = if on_keep { "Keep active" } else { tab.label() };
         label(
-            dc, title, Rect { x: start, w: end - start, ..r }, a.fonts.text, color,
+            dc, tab.label(), Rect { x: start, w: end - start, ..r }, a.fonts.text, color,
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        if let Some(c) = keep {
-            let color = if tab.keep { t.accent } else if on_keep { t.text } else { t.dim };
-            label(dc, if tab.keep { "\u{E73A}" } else { "\u{E739}" }, c, a.fonts.check, color, center);
-        }
         if let Some(c) = close {
             if a.hover == Some(Hit::TabClose(i)) {
                 round(dc, c, c.h / 2, if i == active { t.hover } else { t.bar });
@@ -611,6 +600,22 @@ unsafe fn draw_chrome(dc: HDC, a: &App, t: &Theme) {
         round(dc, l.ram(), l.ram().h / 2, t.hover);
     }
     label(dc, &format!("{} MB", a.ram_mb), l.ram(), a.fonts.text, t.dim, center);
+
+    if let Some(r) = l.keep() {
+        // Outlined while off, filled while on.
+        let on = tab.is_some_and(|t| t.keep);
+        let hovered = a.hover == Some(Hit::Keep);
+        let (back, text) = match () {
+            _ if on => (t.accent, t.field),
+            _ if hovered => (t.hover, t.text),
+            _ => (t.bar, t.text),
+        };
+        round(dc, r, r.h / 2, back);
+        if !on || hovered {
+            shape(dc, r, r.h / 2, if on { t.text } else { t.dim }, Some(l.px(1)));
+        }
+        label(dc, "Keep active", r, a.fonts.text, text, center);
+    }
 
     let field = l.address();
     round(dc, field, field.h / 2, t.field);

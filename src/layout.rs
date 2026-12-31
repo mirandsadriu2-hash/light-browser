@@ -18,8 +18,8 @@ impl Rect {
 pub enum Hit {
     Tab(usize),
     TabClose(usize),
-    /// The "Keep active" checkbox.
-    TabKeep(usize),
+    /// The "Keep active" button, for the tab on screen.
+    Keep,
     NewTab,
     Back,
     Forward,
@@ -79,12 +79,6 @@ impl Layout {
         }
         Some(Rect { x: t.x + t.w - s - self.px(6), y: t.y + (t.h - s) / 2, w: s, h: s })
     }
-    /// The "Keep active" checkbox, beside the close button. Narrow tabs need the room for the
-    /// title; there it is only in the tab's menu.
-    pub fn tab_keep(&self, i: usize, active: bool) -> Option<Rect> {
-        let c = self.tab_close(i, active)?;
-        (self.tab(i).w >= self.px(100)).then_some(Rect { x: c.x - c.w, ..c })
-    }
     pub fn new_tab(&self) -> Rect {
         let s = self.px(28);
         let x = self.px(8) + self.tab_w() * self.tabs as i32 + self.px(4);
@@ -133,8 +127,13 @@ impl Layout {
     pub fn ram(&self) -> Rect {
         Rect { w: self.px(64), ..self.button(self.width - self.px(74 + 66)) }
     }
+    /// "Keep active" for the tab on screen. Left out when the address would get too short.
+    pub fn keep(&self) -> Option<Rect> {
+        let r = Rect { w: self.px(100), ..self.button(self.px(114)) };
+        (self.ram().x - (r.x + r.w) >= self.px(260)).then_some(r)
+    }
     pub fn address(&self) -> Rect {
-        let x = self.px(116);
+        let x = self.keep().map_or(self.px(116), |k| k.x + k.w + self.px(8));
         let room = (self.ram().x - x - self.px(6)).max(0);
         // Long enough to read an address; the rest of the row belongs to the bookmarks.
         let w = if room < self.px(560) { room } else { (room * 36 / 100).clamp(self.px(360), self.px(620)) };        Rect { x, y: self.strip_h() + self.px(5), w, h: self.px(34) }
@@ -207,9 +206,6 @@ impl Layout {
             if self.tab_close(i, i == active).is_some_and(|r| r.contains(x, y)) {
                 return Some(Hit::TabClose(i));
             }
-            if self.tab_keep(i, i == active).is_some_and(|r| r.contains(x, y)) {
-                return Some(Hit::TabKeep(i));
-            }
             if self.tab(i).contains(x, y) {
                 return Some(Hit::Tab(i));
             }
@@ -231,6 +227,7 @@ impl Layout {
         .into_iter()
         .find(|(r, _)| r.contains(x, y))
         .map(|(_, h)| h)
+        .or_else(|| self.keep().filter(|r| r.contains(x, y)).map(|_| Hit::Keep))
         .or_else(|| {
             self.quick(quick).iter().position(|r| r.contains(x, y)).map(Hit::Quick)
         })
@@ -266,8 +263,6 @@ mod tests {
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::Tab(1)));
         let (x, y) = mid(l.tab_close(2, false).unwrap());
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::TabClose(2)));
-        let (x, y) = mid(l.tab_keep(2, false).unwrap());
-        assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::TabKeep(2)));
         let (x, y) = mid(l.new_tab());
         assert_eq!(l.hit(x, y, 0, &[]), Some(Hit::NewTab));
         let (x, y) = mid(l.downloads());
@@ -286,6 +281,11 @@ mod tests {
             let rects = l.quick(&widths);
             let a = l.address();
             assert!(a.w >= l.px(100), "{width}: address too short");
+            if let Some(k) = l.keep() {
+                assert!(k.x >= l.reload().x + l.reload().w && k.x + k.w <= a.x, "{width} {dpi}");
+                assert_eq!(l.hit(k.x + 5, k.y + 5, 0, &widths), Some(Hit::Keep));
+            }
+            assert_eq!(l.keep().is_some(), width > 420);
             let mut end = a.x + a.w;
             for (i, r) in rects.iter().enumerate() {
                 assert!(r.x >= end && r.x + r.w <= l.ram().x, "{width} {dpi}");
@@ -320,7 +320,6 @@ mod tests {
         let l = l(20, 96);
         assert!(l.tab_close(3, false).is_none());
         assert!(l.tab_close(3, true).is_some());
-        assert!(l.tab_keep(3, true).is_none());
     }
 
     #[test]

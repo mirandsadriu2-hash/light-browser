@@ -7,7 +7,7 @@ A small Windows web browser that uses less memory. It is written in Rust with a 
 ## Features
 
 - **Sleeping tabs.** Tabs you are not using are paused after a minute and unloaded after five, or sooner when more than three are loaded. Tabs that play sound, download or hold a call keep running, and tabs with unsaved text are never unloaded.
-- **Keep active.** Tick the box on a tab and it never sleeps.
+- **Keep active.** One button beside the address, and that tab never sleeps.
 - **Memory counter** in the toolbar.
 - **Ad and tracker blocking** with EasyList and EasyPrivacy. It can be turned off per site.
 - **Bookmarks, history and top sites** one click away, plus address and search suggestions.

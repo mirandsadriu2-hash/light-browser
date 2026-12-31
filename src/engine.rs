@@ -684,7 +684,7 @@ pub fn resume(c: &ICoreWebView2Controller) {
 }
 
 fn suspend(id: u64, w: &ICoreWebView2) -> Result<()> {
-    // Freezing takes a moment; the user may have come back or ticked "Keep active" meanwhile.
+    // Freezing takes a moment; the user may have come back or chosen "Keep active" meanwhile.
     let kept = move || with(|a| a.tab(id).is_some_and(|t| t.keep)) == Some(true);
     if with(|a| a.active == id) != Some(false) || kept() {
         return Ok(());

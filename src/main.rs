@@ -56,7 +56,7 @@ pub struct Tab {
     /// The tab whose link or script opened this one.
     pub parent: Option<u64>,
     pub pinned: bool,
-    /// "Keep active" is ticked: it never sleeps.
+    /// "Keep active" is on: it never sleeps.
     pub keep: bool,
     /// AI apps may use this tab.
     pub ai: bool,
@@ -914,12 +914,12 @@ fn set_pinned(id: u64, pinned: bool) {
     redraw();
 }
 
-/// Ticks or clears "Keep active". A tab that was already asleep wakes up in the background.
+/// Turns "Keep active" on or off. A tab that was already asleep wakes up in the background.
 fn set_keep(id: u64, keep: bool) {
     with(|a| {
         a.tab(id).map(|t| {
             t.keep = keep;
-            // Once cleared, the usual countdown starts from here.
+            // Once off, the usual countdown starts from here.
             t.left_at = memory::now();
         })
     });
@@ -1299,7 +1299,7 @@ fn hit_at(l: LPARAM) -> Option<(Hit, Option<u64>)> {
     with(|a| {
         let hit = a.layout().hit(x, y, a.active_index(), &a.quick)?;
         let id = match hit {
-            Hit::Tab(i) | Hit::TabClose(i) | Hit::TabKeep(i) => a.tabs.get(i).map(|t| t.id),
+            Hit::Tab(i) | Hit::TabClose(i) => a.tabs.get(i).map(|t| t.id),
             _ => None,
         };
         Some((hit, id))
@@ -1354,9 +1354,10 @@ fn set_hover(hwnd: HWND, hit: Option<Hit>, track: Option<TRACKMOUSEEVENT_FLAGS>)
 fn click(l: LPARAM) {
     match hit_at(l) {
         Some((Hit::Tab(_), Some(id))) => select_tab(id),
-        Some((Hit::TabKeep(_), Some(id))) => {
-            let keep = with(|a| a.tab(id).is_some_and(|t| t.keep)) == Some(true);
-            set_keep(id, !keep);
+        Some((Hit::Keep, _)) => {
+            if let Some((id, keep)) = with(|a| a.active_tab().map(|t| (t.id, t.keep))).flatten() {
+                set_keep(id, !keep);
+            }
         }
         Some((Hit::NewTab, _)) => run(Cmd::NewTab, 0),
         Some((Hit::Back, _)) => run(Cmd::Back, 0),
@@ -1482,7 +1483,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_RBUTTONUP => {
                 match hit_at(lp) {
-                    Some((Hit::Tab(_) | Hit::TabClose(_) | Hit::TabKeep(_), Some(id))) => tab_menu(id),
+                    Some((Hit::Tab(_) | Hit::TabClose(_), Some(id))) => tab_menu(id),
                     Some((Hit::Shortcut(i), _)) => shortcut_menu(i),
                     _ => {}
                 }
@@ -1534,7 +1535,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_MBUTTONUP => {
                 match hit_at(lp) {
-                    Some((Hit::Tab(_) | Hit::TabClose(_) | Hit::TabKeep(_), Some(id))) => close_tab(id),
+                    Some((Hit::Tab(_) | Hit::TabClose(_), Some(id))) => close_tab(id),
                     Some((Hit::Shortcut(i), _)) => open_shortcut(i, true),
                     _ => {}
                 }

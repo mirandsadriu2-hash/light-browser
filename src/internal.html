@@ -223,7 +223,7 @@ const pages = {
         opt('Freeze after (seconds)', 'The page pauses and comes back instantly.', num('freeze', 1, 2)),
         opt('Unload after (minutes)', 'The page is closed and reloads when you click its tab.', num('sleep', 60, 1)),
         opt('Tabs kept loaded', 'Beyond this, the oldest unload sooner.', num('max_loaded', 1, 1)),
-        el('p', { textContent: 'Tick the box on a tab to keep it active. Pinned tabs, sound, calls and downloads keep running too. Tabs with text you typed are never unloaded.' }),
+        el('p', { textContent: 'Press “Keep active” beside the address and that tab never sleeps. Pinned tabs, sound, calls and downloads keep running too. Tabs with text you typed are never unloaded.' }),
         el('h2', { textContent: 'Ads and trackers' }),
         opt('Block ads and trackers', 'Uses EasyList and EasyPrivacy, updated every few days.', check('block_ads')),
         ...allowed.map((s) => el('div', { className: 'row' }, el('span', { className: 't', textContent: 'Ads allowed on ' + s }),
