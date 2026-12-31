@@ -48,6 +48,8 @@ const el = (tag, props = {}, ...kids) => {
   e.append(...kids);
   return e;
 };
+// A key handler that returns false would swallow the key, so this one returns nothing.
+const onEnter = (input, act) => { input.onkeydown = (e) => { if (e.key === 'Enter') act(); }; };
 const view = document.getElementById('view');
 const page = location.pathname.slice(1) || 'settings';
 const titles = { bookmarks: 'Bookmarks', history: 'History', import: 'Import', extensions: 'Extensions', settings: 'Settings' };
@@ -64,7 +66,7 @@ const pages = {
   bookmarks() {
     const name = el('input', { type: 'text', placeholder: 'New folder name' });
     const add = () => { if (name.value.trim()) send('folder', { title: name.value.trim() }); name.value = ''; };
-    name.onkeydown = (e) => e.key === 'Enter' && add();
+    onEnter(name, add);
     const list = el('div');
     view.append(el('div', { className: 'bar' }, name, el('button', { textContent: 'Add folder', onclick: add })), list);
     on.bookmarks = ({ items }) => {
@@ -182,7 +184,7 @@ const pages = {
     note.setAttribute('role', 'status');
     const q = el('input', { type: 'search', placeholder: 'Search the Chrome Web Store', autofocus: true });
     const search = () => send('extensionStore', { q: q.value });
-    q.onkeydown = (e) => e.key === 'Enter' && search();
+    onEnter(q, search);
     let mine = [], found = [];
     const showOther = () => {
       other.replaceChildren();
